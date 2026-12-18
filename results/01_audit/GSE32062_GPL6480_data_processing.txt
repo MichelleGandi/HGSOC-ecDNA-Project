@@ -1,0 +1,1 @@
+Signal intensity per spot was generated from the scanned image with Feature Extraction Software ver.10.1 (Agilent Technologies) in the default settings.

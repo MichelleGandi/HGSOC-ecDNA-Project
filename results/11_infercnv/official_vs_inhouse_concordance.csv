@@ -1,0 +1,13 @@
+n,spearman,p,note
+0,,,"package or namespace load failed for 'infercnv':
+ .onLoad failed in loadNamespace() for 'rjags', details:
+  call: NULL
+  error: The expected JAGS installation was not found at
+	/opt/jags/versions/jags/current-5
+	The rjags package requires JAGS 5.x.y to be installed.
+
+	The error returned from library.dynam(...) was:
+	unable to load shared object '/Library/Frameworks/R.framework/Versions/4.6/Resources/library/rjags/libs/rjags.so':
+  dlopen(/Library/Frameworks/R.framework/Versions/4.6/Resources/library/rjags/libs/rjags.so, 0x000A): Library not loaded: /opt/jags/versions/jags/current-5/lib/libjags.5.dylib
+  Referenced from: <5591718A-7E65-39B9-BD4A-2EF99E24E276> /Library/Frameworks/R.framework/Versions/4.6/Resources/library/rjags/libs/rjags.so
+  Reason: tried: '/opt/jags/versions/jags/current-5/lib/libjags.5.dylib' (no such file), '/System/Volumes/Preboot/Cryptexes/OS/opt/jags/versions/jags/current-5/lib/libjags.5.dylib' (no such file), '/opt/jags/versions/jags/current-5/lib/libjags.5.dylib' (no such file), '/Library/Frameworks/R.framework/Resources/lib/libjags.5.dylib' (no such file), '/Library/Java/JavaVirtualMachines/jdk-21.0.8+9/Contents/Home/lib/server/libjags.5.dylib' (no such file)"

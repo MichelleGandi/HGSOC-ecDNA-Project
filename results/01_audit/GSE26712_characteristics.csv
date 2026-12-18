@@ -1,0 +1,11 @@
+field,value,n,n_distinct,numeric_like
+status,AWD (alive with disease),24,4,FALSE
+status,DOD (dead of disease),129,4,FALSE
+status,NED (no evidence of disease),32,4,FALSE
+status,,10,4,FALSE
+surgery outcome,Optimal,90,3,FALSE
+surgery outcome,Suboptimal,95,3,FALSE
+surgery outcome,,10,3,FALSE
+tissue,Late-stage high-grade ovarian cancer,185,2,FALSE
+tissue,Normal ovarian surface epithelium,10,2,FALSE
+survival years,NUMERIC min=0.06 median=3.19 max=13.7 n_na=10,185,171,TRUE

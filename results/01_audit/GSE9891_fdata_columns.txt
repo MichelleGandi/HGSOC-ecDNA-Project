@@ -1,0 +1,30 @@
+ID
+Gene title
+Gene symbol
+Gene ID
+UniGene title
+UniGene symbol
+UniGene ID
+Nucleotide Title
+GI
+GenBank Accession
+Platform_CLONEID
+Platform_ORF
+Platform_SPOTID
+Chromosome location
+Chromosome annotation
+GO:Function
+GO:Process
+GO:Component
+GO:Function ID
+GO:Process ID
+GO:Component ID
+
+                 ID                                                  Gene title
+1007_s_at 1007_s_at microRNA 4640///discoidin domain receptor tyrosine kinase 1
+1053_at     1053_at                              replication factor C subunit 2
+117_at       117_at                heat shock protein family A (Hsp70) member 6
+             Gene symbol         Gene ID UniGene title UniGene symbol
+1007_s_at MIR4640///DDR1 100616237///780                             
+1053_at             RFC2            5982                             
+117_at             HSPA6            3310                             

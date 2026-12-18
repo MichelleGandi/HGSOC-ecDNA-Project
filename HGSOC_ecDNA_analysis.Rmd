@@ -1,0 +1,2399 @@
+---
+title: "ecDNA-associated gene expression in HGSOC"
+author: "Michelle Gandidzanwa · Isshaan Singh"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    df_print: kable
+params:
+  install_packages: false
+  run_analysis: true
+  run_singlecell: true
+---
+
+```{r knitr-setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, fig.align = "center")
+```
+
+# Our Project
+Extrachromosomal DNA (ecDNA) carries cancer genes at very high copy number. Because it is rarely measured directly, the expression of genes catalogued on ecDNA has been used in its place. This project tests whether the expression of 347 ecDNA-catalogue genes predicts survival, marks immune-cold tumours in high-grade serous ovarian carcinoma and which cells actually express these genes.
+
+# Install packages
+
+```{r}
+options(repos = c(CRAN = "https://cloud.r-project.org"), timeout = 3600)
+dir.create("logs", showWarnings = FALSE)
+locks <- list.files(.libPaths()[1], "^00LOCK", full.names = TRUE)
+if (length(locks)) { cat("removing stale locks:", basename(locks), "\n"); unlink(locks, recursive = TRUE) }
+
+cran <- c("BiocManager", "remotes", "data.table", "dplyr", "tidyr", "ggplot2",
+          "ggrepel", "patchwork", "survival", "survminer", "glmnet",
+          "randomForestSRC", "timeROC", "matrixStats", "Matrix", "msigdbr",
+          "tidyestimate", "pheatmap", "Seurat", "harmony", "R.utils",
+          "readxl", "jsonlite", "rmarkdown", "knitr", "scales", "zip")
+bioc <- c("S4Vectors", "KEGGREST", "GEOquery", "Biobase", "limma", "edgeR", "GSVA", "fgsea",
+          "TCGAbiolinks", "SummarizedExperiment", "UCell", "scDblFinder",
+          "SingleCellExperiment", "infercnv", "AnnotationDbi", "org.Hs.eg.db")
+
+need <- function(p) !requireNamespace(p, quietly = TRUE)
+on_disk <- rownames(installed.packages(lib.loc = .libPaths()[1]))
+broken  <- Filter(need, intersect(c(cran, bioc), on_disk))
+if (length(broken)) { cat("repairing:", broken, "\n")
+  BiocManager::install(broken, force = TRUE, update = FALSE, ask = FALSE) }
+for (p in cran[vapply(cran, need, logical(1))]) install.packages(p)
+for (p in bioc[vapply(bioc, need, logical(1))])
+  BiocManager::install(p, update = FALSE, ask = FALSE)
+
+if (need("msigdbdf"))
+  try(install.packages("msigdbdf", repos = c("https://igordot.r-universe.dev", getOption("repos"))))
+
+if (need("MCPcounter")) try({
+  zf <- tempfile(fileext = ".zip")
+  download.file("https://codeload.github.com/ebecht/MCPcounter/zip/refs/heads/master", zf, mode = "wb")
+  ud <- tempfile(); unzip(zf, exdir = ud)
+  install.packages(file.path(ud, "MCPcounter-master", "Source"), repos = NULL, type = "source")
+})
+
+if (need("EPIC")) try({
+  zf <- tempfile(fileext = ".zip"); ud <- tempfile()
+  download.file("https://codeload.github.com/GfellerLab/EPIC/zip/refs/heads/master", zf, mode = "wb")
+  unzip(zf, exdir = ud); install.packages(file.path(ud, "EPIC-master"), repos = NULL, type = "source")
+})
+
+all_pk <- c(cran, bioc, "MCPcounter", "msigdbdf", "EPIC")
+for (p in all_pk) {
+  msg <- tryCatch({ loadNamespace(p); NULL }, error = function(e) conditionMessage(e))
+  if (!is.null(msg)) cat("LOAD FAILURE", p, ":", msg, "\n")
+}
+status <- data.frame(package = all_pk,
+                     installed = !vapply(all_pk, need, logical(1)),
+                     version = vapply(all_pk, function(p)
+                       tryCatch(as.character(packageVersion(p)),
+                                error = function(e) NA_character_), ""))
+print(status[!status$installed, ])
+write.csv(status, "logs/00_package_status.csv", row.names = FALSE)
+writeLines(capture.output(sessionInfo()), "logs/00_sessionInfo.txt")
+cat("\nMissing packages:", sum(!status$installed),
+    "\n(infercnv needs JAGS on Windows; if it is missing the pipeline falls back",
+    "\n to a documented in-house CNV smoothing - see Step 11)\n")
+```
+
+# Analysis decisions
+
+```{r config}
+
+SEED <- 20261022
+
+# ---------------- cohort roles (fixed BEFORE any modelling) ----------
+ROLES <- c(GSE32062  = "train",
+           TCGA_OV   = "external_validation",
+           GSE140082 = "external_validation",
+           GSE26712  = "external_validation;DE_tumour_vs_normal",
+           GSE9891   = "immune_characterisation")
+
+# ---------------- per-cohort field mapping (SET AFTER AUDIT, 2026-10-22) ----
+COHORT <- list(
+  # 260 Agilent arrays, all HGSOC stage III/IV (Yoshihara 2012). The 10 GPL570
+  # profiles in this series are re-profiles of patients already among the 260
+  # (titles 516-527) -> not used. Title suffix 'd2'/'R' marks a second
+  # hybridisation batch (recorded as `batch`).
+  GSE32062 = list(platform = "GPL6480", symbol_col = "Gene symbol",
+                  fields = list(stage = "Stage", grade = "grading", debulk = "surgery status"),
+                  derive = quote({ debulk <- tolower(debulk); batch <- ifelse(grepl("d2|R", sub(".*cancer ", "", title)), "batch2", "batch1") }),
+                  eligible = NULL, eligible_text = NULL),
+  # ICON7 translational (DASL, FFPE). 380 samples; HGSOC = serous & high grade
+  # (212, all within the authors' manuscript_analysis359 set). Arms differ in
+  # outcome -> treatment arm is carried as `arm` for stratification.
+  GSE140082 = list(platform = "GPL14951", symbol_col = "Symbol",
+                   fields = list(histology = "histology.serous", grade = "newgrade", stage = "figo_stage",
+                                 debulk = "debulking_status", age = "age", arm = "treatment"),
+                   numeric = "age", derive = quote({ debulk <- tolower(debulk) }),
+                   eligible = quote(histology == "serous" & grade == "high.grade"),
+                   eligible_text = "not serous high-grade (histology.serous / newgrade)"),
+  # 185 late-stage high-grade tumours + 10 normal OSE (normals used only in step 05).
+  GSE26712 = list(platform = "GPL96", symbol_col = "Gene symbol",
+                  fields = list(tissue = "tissue", debulk = "surgery outcome"),
+                  derive = quote({ debulk <- tolower(debulk) }),
+                  eligible = quote(!grepl("normal", tissue, ignore.case = TRUE)),
+                  eligible_text = "normal ovarian surface epithelium (used only in DE step)"),
+  # Survival exists in the original publication supplement but is
+  # not in the GEO characteristics -> "survival not incorporated" here.
+  GSE9891 = list(platform = "GPL570", symbol_col = "Gene symbol",
+                 fields = list(type = "Type ", subtype = "Subtype ", stage = "StageCode ",
+                               grade = "Consolidated.Grade ", site = "Primary.Site "),
+                 eligible = quote(type == "Malignant" & subtype == "Ser/PapSer" & grade %in% c("2", "3")),
+                 eligible_text = "not malignant serous/papillary-serous grade 2-3 (LMP, endometrioid, grade 1 or missing grade)")
+)
+
+# ---------------- scale decisions (SET AFTER AUDIT) ------------------
+# All four series matrices are already log2: GSE32062 = Agilent log2 with
+# 75th-percentile shift (q75 ~ 0, negatives expected); GSE140082 = Illumina
+# log2 (4.4-15.6); GSE26712 / GSE9891 = RMA log2.
+SCALE <- list(GSE32062 = "log2", GSE140082 = "log2", GSE26712 = "log2", GSE9891 = "log2")
+
+# ---------------- endpoint definitions (SET AFTER AUDIT) -------------
+# GSE32062: 'os (m)' months, 'death (1)' 1 = death.
+# GSE140082: final_ostm in DAYS (median 758, max 1281 among HGSOC), final_osid 1 = death.
+# GSE26712: 'survival years'; status DOD = dead of disease (event); AWD / NED censored.
+#   No 'dead of other causes' category exists, so this is effectively disease-specific death.
+ENDPOINT <- list(
+  GSE32062  = list(time = "os (m)", event = "death (1)", time_unit = "months",
+                   event_code = list(event = "1", censor = "0")),
+  GSE140082 = list(time = "final_ostm", event = "final_osid", time_unit = "days",
+                   event_code = list(event = "1", censor = "0")),
+  GSE26712  = list(time = "survival years", event = "status", time_unit = "years",
+                   event_code = list(event = "DOD (dead of disease)",
+                                     censor = c("AWD (alive with disease)", "NED (no evidence of disease)")))
+)
+# Missing expression values (GSE140082 only): probes with >10% missing dropped,
+# remaining values imputed with the probe median (unsupervised, outcome-blind).
+MAX_PROBE_NA <- 0.10
+
+# ---------------- modelling --------------------------------------------
+PRIMARY_ENDPOINT <- "OS"            # overall survival, months
+OUTER_FOLDS  <- 5
+OUTER_REPEATS <- 10
+INNER_FOLDS  <- 5
+ENET_ALPHAS  <- c(0.1, 0.25, 0.5, 0.75, 1)
+RSF_NTREE    <- 500
+RSF_GRID     <- expand.grid(mtry = c(10, 20, 40), nodesize = c(10, 30))
+N_RANDOM_SIGNATURES <- 200          # null distribution of same-size random panels
+HORIZON_MONTHS <- 36                # prespecified time-dependent AUC horizon
+# Tie-break rule for model choice, fixed in advance: choose the model with the
+# higher mean outer-CV C-index; if within 0.01, choose elastic net (interpretable).
+MODEL_TIE_MARGIN <- 0.01
+
+# ---------------- single cell ------------------------------------------
+SC_MAD <- 3                         # MAD multiplier for per-sample QC
+SC_MT_CEILING <- 25                 # absolute % mito ceiling applied after MAD
+SC_NPCS <- 30
+SC_RES  <- 0.5
+INFERCNV_MAX_OBS_PER_SAMPLE <- 400  # memory cap (8 GB laptop)
+INFERCNV_MAX_REF <- 1500
+
+# GSE165897: author cell-type label(s) that denote malignant epithelial cells
+# (set after reading results/13_gse165897/cellInfo_values_*.csv)
+# Set after audit: cell_type values are EOC / Stromal / Immune; EOC = epithelial
+# ovarian cancer cells as called by the authors (Zhang et al. 2022). Mesothelial
+# cells are under Stromal and are therefore not counted as malignant.
+SC165_MALIGNANT_LABELS <- "EOC"
+```
+
+# Helper functions
+
+```{r helpers}
+# ============================================================
+# shared helpers used by every step.
+# ============================================================
+suppressPackageStartupMessages({
+  library(data.table); library(ggplot2)
+})
+options(stringsAsFactors = FALSE, timeout = 7200, warn = 1)
+Sys.setenv(VROOM_CONNECTION_SIZE = 2^22)
+
+
+# ---- directories ----------------------------------------------------
+dirs <- c("data/raw", "data/processed", "data/reference", "results", "logs")
+invisible(lapply(dirs, dir.create, recursive = TRUE, showWarnings = FALSE))
+out_dir <- function(step) { d <- file.path("results", step); dir.create(d, showWarnings = FALSE, recursive = TRUE); d }
+
+# ---- logging --------------------------------------------------------
+say <- function(...) {
+  m <- paste0(format(Sys.time(), "[%H:%M:%S] "), sprintf(...))
+  cat(m, "\n", sep = "")
+  # mirror to an unlocked progress file so a running step can be monitored
+  if (nzchar(Sys.getenv("PIPELINE_STEP")))
+    cat(m, "\n", sep = "", file = file.path("logs", paste0(Sys.getenv("PIPELINE_STEP"), ".progress")), append = TRUE)
+}
+hr  <- function(title) cat("\n==========", title, "==========\n")
+
+# Exclusion log: one row per excluded sample with an explicit reason.
+log_exclusion <- function(cohort, sample, reason) {
+  if (!length(sample)) return(invisible())
+  f <- "results/exclusion_log.csv"
+  new <- data.table(cohort = cohort, sample = sample, reason = reason,
+                    time = format(Sys.time()))
+  old <- if (file.exists(f)) fread(f) else NULL
+  if (!is.null(old)) old <- old[!(cohort == new$cohort[1] & reason == new$reason[1])]
+  fwrite(rbind(old, new), f)
+}
+
+# Decision log: every non-trivial processing decision, appended per run.
+log_decision <- function(step, item, decision, evidence = "") {
+  f <- "results/decision_log.csv"
+  new <- data.table(step = step, item = item, decision = decision, evidence = evidence)
+  old <- if (file.exists(f)) fread(f) else NULL
+  if (!is.null(old)) old <- old[!(step == new$step & item == new$item)]
+  fwrite(rbind(old, new), f)
+}
+
+# ---- hard checks ----------------------------------------------------
+check <- function(cond, msg) if (!isTRUE(cond)) stop("CHECK FAILED: ", msg, call. = FALSE) else invisible(TRUE)
+need_file <- function(f, made_by) check(file.exists(f), sprintf("%s missing - run %s first", f, made_by))
+
+# ---- expression helpers ---------------------------------------------
+# Distribution summary used to decide (not guess) an array's scale.
+scale_audit <- function(m) {
+  v <- as.numeric(m); v <- v[is.finite(v)]
+  q <- quantile(v, c(0, .01, .25, .5, .75, .99, 1))
+  data.table(n_genes = nrow(m), n_samples = ncol(m), n_na = sum(!is.finite(as.numeric(m))),
+             n_negative = sum(v < 0), q0 = q[1], q01 = q[2], q25 = q[3], median = q[4],
+             q75 = q[5], q99 = q[6], q100 = q[7])
+}
+
+# Collapse probes -> gene symbol. Rule (documented, applied identically to
+# every array): drop probes with no symbol or mapping to >1 gene ("///"),
+# then keep, per gene, the probe with the highest mean expression.
+collapse_to_symbol <- function(expr, symbols, cohort = "") {
+  symbols <- trimws(as.character(symbols))
+  amb  <- grepl("///", symbols)
+  keep <- !is.na(symbols) & symbols != "" & symbols != "---" & !amb
+  say("%s probes: %d total, %d unmapped, %d multi-gene (dropped)", cohort,
+      length(symbols), sum(is.na(symbols) | symbols %in% c("", "---")), sum(amb))
+  expr <- expr[keep, , drop = FALSE]; symbols <- symbols[keep]
+  ord  <- order(rowMeans(expr, na.rm = TRUE), decreasing = TRUE)
+  expr <- expr[ord, , drop = FALSE]; symbols <- symbols[ord]
+  keep <- !duplicated(symbols)
+  expr <- expr[keep, , drop = FALSE]; rownames(expr) <- symbols[keep]
+  expr
+}
+
+# Gene-wise z-score with SUPPLIED centre/scale (so training-fold statistics
+# can be applied to held-out data).
+zfit   <- function(m) list(mu = rowMeans(m, na.rm = TRUE), sd = matrixStats::rowSds(m, na.rm = TRUE))
+zapply <- function(m, z) {
+  g <- intersect(rownames(m), names(z$mu))
+  out <- (m[g, , drop = FALSE] - z$mu[g]) / z$sd[g]
+  out[!is.finite(out)] <- 0
+  out
+}
+
+# ---- survival helpers -----------------------------------------------
+# Reverse Kaplan-Meier median follow-up (censoring treated as the event).
+median_followup <- function(time, event) {
+  f <- survival::survfit(survival::Surv(time, 1 - event) ~ 1)
+  unname(summary(f)$table["median"])
+}
+
+save_plot <- function(p, file, w = 6, h = 4.5) ggsave(file, p, width = w, height = h, dpi = 300, bg = "white")
+
+theme_set(theme_bw(base_size = 11) + theme(panel.grid.minor = element_blank()))
+set.seed(SEED)
+
+# ---- MSigDB gene sets, robust to msigdbr API changes (v10 uses `collection`) ----
+get_msig <- function(collection = "H", subcollection = NULL) {
+  m <- tryCatch(msigdbr::msigdbr(species = "Homo sapiens", collection = collection, subcollection = subcollection),
+         error = function(e) tryCatch(msigdbr::msigdbr(species = "Homo sapiens", category = collection,
+                                                       subcategory = subcollection), error = function(e2) NULL))
+  if (!is.null(m) && nrow(m)) return(split(m$gene_symbol, m$gs_name))
+  # fallback: public MSigDB Hallmark GMT (only the Hallmark collection is used in this project)
+  check(collection == "H", "msigdbr unavailable and no fallback for this collection")
+  f <- "data/reference/h.all.v2024.1.Hs.symbols.gmt"
+  check(file.exists(f), sprintf("%s missing - put the data folder next to this notebook (see data/README.md)", f))
+  l <- strsplit(readLines(f), "\t"); setNames(lapply(l, function(x) x[-(1:2)]), sapply(l, `[`, 1))
+}
+
+# ---- locked-model scoring (identical rule everywhere) ----
+# per-gene z-score within the scored cohort, then the PRIMARY locked model:
+# enet -> sum(beta * z); rsf -> ensemble mortality. Missing locked genes -> z = 0.
+score_locked <- function(ex, fz, model = fz$primary) {
+  wz <- function(m) { z <- t(scale(t(m))); z[!is.finite(z)] <- 0; z }
+  if (model == "enet") {
+    b <- fz$enet$beta; if (!length(b)) return(rep(NA_real_, ncol(ex)))
+    g <- intersect(names(b), rownames(ex)); return(drop(crossprod(wz(ex[g, , drop = FALSE]), b[g])))
+  }
+  rg <- fz$rsf$genes; Z <- matrix(0, length(rg), ncol(ex), dimnames = list(rg, colnames(ex)))
+  gg <- intersect(rg, rownames(ex)); Z[gg, ] <- wz(ex[gg, , drop = FALSE])
+  D <- as.data.frame(t(Z)); colnames(D) <- make.names(colnames(D))
+  randomForestSRC::predict.rfsrc(fz$rsf$forest, D)$predicted
+}
+```
+
+
+```{r helpers-sc}
+# ============================================================
+# shared single-cell helpers shared
+# ============================================================
+suppressPackageStartupMessages({ library(Seurat); library(Matrix) })
+options(future.globals.maxSize = 4 * 1024^3)
+
+# Canonical markers (multiple per population; no single-gene calls)
+MARKERS <- list(
+  Epithelial   = c("EPCAM", "KRT8", "KRT18", "KRT19", "PAX8", "WFDC2", "MUC16", "CLDN4"),
+  T_cell       = c("CD3D", "CD3E", "CD2", "TRAC", "CD247"),
+  NK           = c("NKG7", "GNLY", "KLRD1", "KLRF1", "FCGR3A", "NCAM1"),
+  B_cell       = c("MS4A1", "CD79A", "CD79B", "BANK1", "CD19"),
+  Plasma       = c("JCHAIN", "MZB1", "IGKC", "SDC1", "XBP1"),
+  Myeloid      = c("CD68", "CD14", "LYZ", "CSF1R", "C1QA", "C1QB", "FCGR3A", "AIF1"),
+  DC           = c("CLEC9A", "XCR1", "CD1C", "FCER1A", "LILRA4", "LAMP3"),
+  Mast         = c("TPSAB1", "TPSB2", "CPA3", "KIT"),
+  Fibroblast   = c("DCN", "LUM", "COL1A1", "COL1A2", "PDGFRA", "COL3A1"),
+  SMC_Pericyte = c("ACTA2", "RGS5", "MYH11", "PDGFRB", "MCAM", "TAGLN"),
+  Endothelial  = c("PECAM1", "VWF", "CDH5", "CLDN5", "PLVAP"),
+  Ovarian_stroma = c("STAR", "CYP17A1", "DLK1", "ARX", "FOXL2", "NR5A1"))
+SIGS_FIXED <- list(
+  CYTOTOXICITY = c("GZMA", "GZMB", "GZMH", "GZMK", "PRF1", "GNLY", "NKG7"),
+  MHCI_ANTIGEN_PRESENTATION = c("HLA-A", "HLA-B", "HLA-C", "B2M", "TAP1", "TAP2", "TAPBP", "NLRC5", "PSMB8", "PSMB9"),
+  EXHAUSTION = c("PDCD1", "HAVCR2", "LAG3", "TIGIT", "TOX", "CTLA4"),
+  CELL_CYCLE = c("MKI67", "TOP2A", "CENPF", "NUSAP1", "UBE2C", "BIRC5", "CDK1", "CCNB1"))
+
+# Sample-informed QC: thresholds computed WITHIN each sample from its own
+# distribution (median +/- k*MAD on log scale), so a deeply sequenced sample
+# is not judged by another's cut-offs.
+qc_flags <- function(md, k = SC_MAD, mt_ceiling = SC_MT_CEILING) {
+  md <- as.data.table(md, keep.rownames = "cell")
+  md[, `:=`(lc = log10(nCount_RNA + 1), lf = log10(nFeature_RNA + 1))]
+  md[, `:=`(
+    lo_count = median(lc) - k * mad(lc), hi_count = median(lc) + k * mad(lc),
+    lo_feat  = pmax(log10(200), median(lf) - k * mad(lf)),
+    hi_mt    = pmin(mt_ceiling, median(percent.mt) + k * mad(percent.mt))), by = sample]
+  md[, fail_count := lc < lo_count | lc > hi_count]
+  md[, fail_feat := lf < lo_feat]
+  md[, fail_mt := percent.mt > hi_mt]
+  md[, pass := !(fail_count | fail_feat | fail_mt)]
+  md
+}
+
+# Cluster annotation from marker modules (version 2).
+# Module expression = cluster mean of AverageExpression (normalised, NON-log
+# space) over the module's genes. A type is ELIGIBLE for a cluster only if its
+# module is genuinely expressed there (>= min_abs); among eligible types the
+# label is the one with the highest expression relative to that type's best
+# cluster. v1 z-scored modules across clusters, which labelled a T-cell cluster
+# "Mast" because it was merely the least-low cluster for TPSAB1/CPA3.
+ANNOT_VERSION <- 2
+annotate_clusters <- function(obj, markers = MARKERS, cluster_col = "seurat_clusters", min_abs = 0.5) {
+  av <- AverageExpression(obj, features = unique(unlist(markers)), group.by = cluster_col,
+                          assays = "RNA", layer = "data")$RNA
+  av <- as.matrix(av); colnames(av) <- sub("^g", "", colnames(av))
+  mod <- sapply(markers, function(g) colMeans(av[intersect(g, rownames(av)), , drop = FALSE]))
+  rel <- sweep(mod, 2, pmax(apply(mod, 2, max), 1e-9), "/")
+  rel[mod < min_abs] <- NA
+  pick <- function(r) { o <- order(-r, na.last = NA); if (!length(o)) c(NA, NA) else c(o[1], if (length(o) > 1) o[2] else NA) }
+  P <- t(apply(rel, 1, pick))
+  lab <- ifelse(is.na(P[, 1]), "Unassigned", colnames(mod)[P[, 1]])
+  top <- rel[cbind(seq_len(nrow(rel)), ifelse(is.na(P[, 1]), 1, P[, 1]))]
+  sec <- ifelse(is.na(P[, 2]), 0, rel[cbind(seq_len(nrow(rel)), ifelse(is.na(P[, 2]), 1, P[, 2]))])
+  gap <- top - sec
+  data.table(cluster = rownames(mod), label = lab, second = ifelse(is.na(P[, 2]), "none", colnames(mod)[P[, 2]]),
+             rel_best = round(top, 2), gap = round(gap, 2), abs_best = round(mod[cbind(seq_len(nrow(mod)), ifelse(is.na(P[, 1]), 1, P[, 1]))], 2),
+             confidence = ifelse(lab == "Unassigned", "none", ifelse(gap > .4, "high", ifelse(gap > .2, "medium", "low"))))
+}
+
+# T/NK subtypes: CD3 removed from subtype modules (shared); an "NK" cluster with
+# substantial CD3 expression is re-assigned to CD8_T or CD4_T by CD8A vs CD4.
+TNK_MARKERS <- list(CD8_T = c("CD8A", "CD8B"), CD4_T = c("CD4", "IL7R", "CCR7", "LTB"),
+                    Treg = c("FOXP3", "IL2RA", "CTLA4", "TNFRSF4"), NK = c("KLRF1", "FCGR3A", "NCAM1", "KLRD1"))
+subtype_tnk <- function(tnk) {
+  a <- annotate_clusters(tnk, TNK_MARKERS, min_abs = 0.2)
+  av <- as.matrix(AverageExpression(tnk, features = c("CD3D", "CD3E", "CD8A", "CD4"), group.by = "seurat_clusters",
+                                    assays = "RNA", layer = "data")$RNA)
+  colnames(av) <- sub("^g", "", colnames(av))
+  cd3 <- colMeans(av[intersect(c("CD3D", "CD3E"), rownames(av)), , drop = FALSE])[a$cluster]
+  fix <- a$label == "NK" & cd3 > 2
+  a$label[fix] <- ifelse(av["CD8A", a$cluster[fix]] >= av["CD4", a$cluster[fix]], "CD8_T", "CD4_T")
+  a$label[a$label == "Unassigned"] <- ifelse(cd3[a$label == "Unassigned"] > 2, "T_cell", "NK")
+  a$cd3_mean <- round(cd3, 2); a$reassigned_from_NK <- fix
+  a
+}
+
+# Full annotation of an atlas: compartments by cluster, then T/NK sub-clustering.
+annotate_atlas <- function(so, od) {
+  ann <- annotate_clusters(so)
+  fwrite(ann, file.path(od, "cluster_annotation_confidence.csv"))
+  so$cell_type <- ann$label[match(as.character(so$seurat_clusters), ann$cluster)]
+  so$annotation_confidence <- ann$confidence[match(as.character(so$seurat_clusters), ann$cluster)]
+  tnk <- subset(so, cell_type %in% c("T_cell", "NK"))
+  tnk <- FindVariableFeatures(tnk, nfeatures = 1500, verbose = FALSE) |> ScaleData(verbose = FALSE) |> RunPCA(npcs = 20, verbose = FALSE)
+  tnk <- harmony::RunHarmony(tnk, "sample", verbose = FALSE) |> FindNeighbors(reduction = "harmony", dims = 1:20, verbose = FALSE) |>
+    FindClusters(resolution = 0.8, verbose = FALSE)
+  sa <- subtype_tnk(tnk); fwrite(sa, file.path(od, "tnk_subcluster_annotation.csv"))
+  v <- setNames(as.character(so$cell_type), colnames(so))
+  v[colnames(tnk)] <- sa$label[match(as.character(tnk$seurat_clusters), sa$cluster)]
+  so <- AddMetaData(so, v, col.name = "cell_subtype")
+  so@misc$annot_version <- ANNOT_VERSION
+  so
+}
+
+# Read a dense genes x cells TSV(.gz) in row chunks into a sparse matrix,
+# so a 50k-cell table never sits in memory as a dense matrix.
+read_dense_tsv_sparse <- function(file, chunk = 1500) {
+  con <- gzfile(file, "r"); on.exit(close(con))
+  header <- strsplit(readLines(con, n = 1), "\t")[[1]]
+  blocks <- list(); genes <- character(0)
+  repeat {
+    lines <- readLines(con, n = chunk)
+    if (!length(lines)) break
+    dt <- fread(text = c(paste(header, collapse = "\t"), lines), sep = "\t", header = TRUE)
+    # first column = gene ids whether or not the header names it (fread handles both)
+    g <- dt[[1]]; m <- as.matrix(dt[, -1])
+    genes <- c(genes, g); blocks[[length(blocks) + 1]] <- as(Matrix(m, sparse = TRUE), "CsparseMatrix")
+    rm(dt, m); gc(FALSE)
+  }
+  M <- do.call(rbind, blocks); rownames(M) <- genes
+  cells <- if (length(header) == ncol(M) + 1) header[-1] else header
+  colnames(M) <- cells
+  M
+}
+
+# ---------------- programme scoring & localisation ----------------
+COMPARTMENT <- function(state) {
+  s <- as.character(state)
+  dplyr::case_when(
+    s == "Epithelial_malignant" ~ "Malignant",
+    grepl("^Epithelial", s) ~ "Epithelial_other",
+    s %in% c("CD8_T", "CD4_T", "Treg", "NK", "T_cell") ~ "T_NK",
+    s %in% c("B_cell", "Plasma") ~ "B_Plasma",
+    s %in% c("Myeloid", "DC", "Mast") ~ "Myeloid",
+    s %in% c("Fibroblast", "SMC_Pericyte", "Ovarian_stroma") ~ "Stromal",
+    s == "Endothelial" ~ "Endothelial",
+    TRUE ~ "Other")
+}
+
+# genes of the locked model with a direction: enet -> coefficient sign;
+# rsf -> top-20 permutation-importance genes, sign of univariate Cox in GSE32062
+model_gene_signs <- function(fz) {
+  if (fz$primary == "enet") return(fz$enet$beta)
+  vi <- fz$rsf$forest$importance; g <- fz$rsf$genes[match(names(vi), make.names(fz$rsf$genes))]
+  top <- head(g[order(-vi)], 20)
+  tr <- readRDS("data/processed/GSE32062.rds"); cl <- tr$clin[tr$clin$survival_usable, ]
+  setNames(sapply(top, function(x) { z <- as.numeric(scale(tr$expr[x, cl$sample]))
+    unname(coef(survival::coxph(survival::Surv(cl$os_month, cl$os_event) ~ z))) }), top)
+}
+
+build_signatures <- function() {
+  pn <- readRDS("data/processed/panels.rds"); fz <- readRDS("data/processed/frozen_model.rds")
+  b <- model_gene_signs(fz)
+  sig <- c(list(ECDNA_CORE = pn$panels$core_all, ECDNA_IMMUNO = pn$panels$core_immuno,
+                ECDNA_NONIMMUNO = pn$panels$core_nonimmuno, ECDNA_STRICT = pn$panels$core_strict),
+           SIGS_FIXED)
+  # signed prognostic gene set: UCell '+'/'-' syntax keeps direction
+  # (it is NOT the fitted model's score - weights/interactions are discarded)
+  if (length(b) >= 3) sig$MODEL_SIGNED <- c(paste0(names(b)[b > 0], "+"), paste0(names(b)[b < 0], "-"))
+  if (sum(b > 0) >= 3) sig$MODEL_RISK_UP <- names(b)[b > 0]
+  sig
+}
+
+score_programmes <- function(so, sigs) {
+  sigs <- lapply(sigs, function(g) g[sub("[+-]$", "", g) %in% rownames(so)])
+  sigs <- sigs[lengths(sigs) >= 3]
+  mr <- max(1500, max(lengths(sigs)) + 100)
+  UCell::AddModuleScore_UCell(so, features = sigs, maxRank = mr, chunk.size = 1000, ncores = 1, name = "_UCell")
+}
+
+localise <- function(so, od, tag) {
+  md <- as.data.table(so@meta.data, keep.rownames = "cell")
+  md[, compartment := COMPARTMENT(cell_state)]
+  sc <- grep("_UCell$", names(md), value = TRUE)
+  long <- melt(md[, c("cell", "sample", "condition", "compartment", sc), with = FALSE],
+               measure.vars = sc, variable.name = "signature", value.name = "score")
+  long[, signature := sub("_UCell$", "", signature)]
+  pl <- long[, .(n_cells = .N, mean = mean(score), median = median(score)), by = .(sample, condition, compartment, signature)]
+  fwrite(pl, file.path(od, paste0(tag, "_patient_compartment_scores.csv")))
+  # per-patient: does the malignant compartment carry the highest programme score?
+  rk <- pl[n_cells >= 20 & compartment != "Other", .(top = compartment[which.max(mean)],
+           malignant_minus_next = if ("Malignant" %in% compartment) mean[compartment == "Malignant"] -
+             max(mean[compartment != "Malignant"]) else NA_real_), by = .(sample, signature)]
+  fwrite(rk, file.path(od, paste0(tag, "_top_compartment_per_patient.csv")))
+  pp <- pl[n_cells >= 20 & compartment != "Other" & signature %in% c("ECDNA_CORE", "ECDNA_IMMUNO", "ECDNA_NONIMMUNO", "MODEL_SIGNED", "MODEL_RISK_UP")]
+  save_plot(ggplot(pp, aes(compartment, mean)) + geom_boxplot(outlier.shape = NA) +
+    geom_line(aes(group = sample), colour = "grey70", linewidth = .3) + geom_point(aes(colour = condition), size = 1.2) +
+    facet_wrap(~ signature, scales = "free_y") + theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+    labs(x = NULL, y = "Patient-level mean UCell score", title = paste(tag, "- programme score by compartment (one point per patient)")),
+    file.path(od, paste0(tag, "_programme_by_compartment.png")), 11, 7)
+  long
+}
+
+# pseudobulk: raw counts summed per sample x compartment
+pseudobulk <- function(so, by = c("sample", "compartment")) {
+  md <- so@meta.data; md$compartment <- COMPARTMENT(md$cell_state)
+  grp <- interaction(md[, by], sep = "|", drop = TRUE)
+  cnt <- LayerData(so, "counts")
+  mm <- Matrix::sparse.model.matrix(~ 0 + grp); colnames(mm) <- levels(grp)
+  pb <- cnt %*% mm
+  parts <- tstrsplit(colnames(pb), "|", fixed = TRUE)
+  list(counts = pb, groups = data.table(id = colnames(pb), sample = parts[[1]], compartment = parts[[2]]),
+       n_cells = as.integer(table(grp)[colnames(pb)]))
+}
+
+# which compartment expresses each panel gene most (tumour samples, patient-averaged CPM)
+gene_origin <- function(so, genes, od, tag, min_cells = 20) {
+  pb <- pseudobulk(so); g <- copy(pb$groups); g$n <- pb$n_cells
+  md <- unique(as.data.table(so@meta.data)[, .(sample, condition)])
+  g <- merge(g, md, by = "sample")[condition != "Normal_ovary" & n >= min_cells & compartment != "Other"]
+  cpm <- t(t(as.matrix(pb$counts[intersect(genes, rownames(pb$counts)), g$id])) / Matrix::colSums(pb$counts[, g$id])) * 1e6
+  L <- data.table(gene = rownames(cpm), cpm)
+  L <- melt(L, id.vars = "gene", variable.name = "id", value.name = "cpm", variable.factor = FALSE)
+  L <- merge(L, g[, .(id, sample, compartment)], by = "id")
+  avg <- L[, .(cpm = mean(cpm), n_patients = .N), by = .(gene, compartment)]
+  dom <- avg[, .(dominant = compartment[which.max(cpm)], dom_cpm = max(cpm),
+                 malignant_share = if ("Malignant" %in% compartment) cpm[compartment == "Malignant"] / sum(cpm) else NA_real_),
+             by = gene]
+  fwrite(avg, file.path(od, paste0(tag, "_gene_compartment_cpm.csv")))
+  fwrite(dom, file.path(od, paste0(tag, "_gene_dominant_compartment.csv")))
+  # share of all panel-gene UMIs in each tumour sample contributed by each compartment
+  sh <- g[, .(sample, compartment, id)]
+  sh$panel_umi <- Matrix::colSums(pb$counts[intersect(genes, rownames(pb$counts)), sh$id])
+  sh[, share := panel_umi / sum(panel_umi), by = sample]
+  fwrite(sh, file.path(od, paste0(tag, "_panel_umi_share_by_compartment.csv")))
+  list(dominant = dom, share = sh)
+}
+
+# Standard atlas figures (always on the integrated 'umap' reduction)
+plot_atlas <- function(so, od, title = "") {
+  save_plot(DimPlot(so, reduction = "umap", group.by = "cell_type", label = TRUE, repel = TRUE, raster = TRUE) + ggtitle(title),
+            file.path(od, "umap_cell_type.png"), 8, 6)
+  save_plot(DimPlot(so, reduction = "umap", group.by = "cell_subtype", label = TRUE, repel = TRUE, raster = TRUE, label.size = 3) +
+            NoLegend() + ggtitle(paste(title, "- subtypes")), file.path(od, "umap_cell_subtype.png"), 8, 6)
+  if ("condition" %in% names(so@meta.data) && length(unique(so$condition)) > 1)
+    save_plot(DimPlot(so, reduction = "umap", group.by = "condition", raster = TRUE), file.path(od, "umap_condition.png"), 7, 6)
+  dp <- DotPlot(so, features = lapply(MARKERS, function(g) head(intersect(g, rownames(so)), 4)), group.by = "cell_type") +
+    theme(axis.text.x = element_text(angle = 90, hjust = 1, vjust = .5, size = 7))
+  save_plot(dp, file.path(od, "dotplot_markers.png"), 16, 6)
+  comp <- as.data.table(so@meta.data)[, .N, by = .(sample, condition, cell_subtype)][, frac := N / sum(N), by = sample]
+  fwrite(comp, file.path(od, "composition_per_patient.csv"))
+  save_plot(ggplot(comp, aes(sample, frac, fill = cell_subtype)) + geom_col() +
+    facet_grid(~ condition, scales = "free_x", space = "free") +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1)) + labs(y = "Fraction of cells", x = NULL),
+    file.path(od, "composition_per_patient.png"), 10, 5)
+}
+```
+
+```{r}
+# objects that every step use
+KEEP <- c(ls(), "KEEP", "end_step")
+end_step <- function() { rm(list = setdiff(ls(envir = globalenv()), KEEP), envir = globalenv()); invisible(gc()) }
+```
+
+# Bulk analysis
+
+## Read and audit the bulk GEO cohorts
+
+```{r}
+set.seed(SEED)
+
+suppressPackageStartupMessages({ library(GEOquery); library(Biobase) })
+od <- out_dir("01_audit")
+
+gses <- c("GSE32062", "GSE140082", "GSE26712", "GSE9891")
+scale_rows <- list()
+
+for (gse in gses) {
+  hr(gse)
+  rds <- file.path("data/raw", paste0(gse, "_eset.rds"))
+  check(file.exists(rds), sprintf("%s missing - put the data folder next to this notebook (see data/README.md)", rds))
+  gl <- readRDS(rds)
+  say("%s: %d ExpressionSet(s): %s", gse, length(gl), paste(names(gl), collapse = ", "))
+  for (nm in names(gl)) {
+    g  <- gl[[nm]]; pd <- pData(g)
+    tag <- if (length(gl) > 1) paste0(gse, "_", sub(".*-(GPL[0-9]+).*", "\\1", nm)) else gse
+    say("  %s: %d features x %d samples; platform %s", tag, nrow(g), ncol(g),
+        paste(unique(pd$platform_id), collapse = ","))
+    fwrite(cbind(gsm = rownames(pd), pd), file.path(od, paste0(tag, "_pdata.csv")))
+    ch <- grep(":ch1$", colnames(pd), value = TRUE)
+    chars <- rbindlist(lapply(ch, function(cc) {
+      tb <- table(pd[[cc]], useNA = "ifany")
+      data.table(field = sub(":ch1$", "", cc), value = names(tb), n = as.integer(tb),
+                 n_distinct = length(tb))
+    }))
+    # numeric fields: summarise rather than enumerate
+    chars[, numeric_like := suppressWarnings(!is.na(as.numeric(value)))]
+    num_fields <- chars[, .(frac_num = mean(numeric_like)), by = field][frac_num > .8, field]
+    num_summ <- rbindlist(lapply(num_fields, function(f) {
+      x <- suppressWarnings(as.numeric(pd[[paste0(f, ":ch1")]]))
+      data.table(field = f, value = sprintf("NUMERIC min=%.3g median=%.3g max=%.3g n_na=%d",
+                 min(x, na.rm = TRUE), median(x, na.rm = TRUE), max(x, na.rm = TRUE), sum(is.na(x))),
+                 n = sum(!is.na(x)), n_distinct = length(unique(x)), numeric_like = TRUE)
+    }))
+    chars <- rbind(chars[!field %in% num_fields], num_summ)
+    fwrite(chars, file.path(od, paste0(tag, "_characteristics.csv")))
+    writeLines(c(colnames(fData(g)), "", capture.output(head(fData(g)[, 1:min(6, ncol(fData(g)))], 3))),
+               file.path(od, paste0(tag, "_fdata_columns.txt")))
+    # data processing text describes normalisation and scale
+    writeLines(unique(as.character(pd$data_processing)), file.path(od, paste0(tag, "_data_processing.txt")))
+    sa <- scale_audit(exprs(g)); sa[, cohort := tag]
+    scale_rows[[tag]] <- sa
+    print(sa)
+    # duplicated titles can reveal technical replicates / re-profiled patients
+    dup <- pd$title[duplicated(pd$title)]
+    if (length(dup)) say("  WARNING duplicated titles: %s", paste(head(dup), collapse = "; "))
+  }
+}
+
+fwrite(rbindlist(scale_rows, fill = TRUE), file.path(od, "scale_audit.csv"))
+say("Audit written to %s. Next: inspect it, set SCALE/ENDPOINT in the Analysis decisions section, then Step 02 applies them.", od)
+end_step()
+```
+
+## Prepare the bulk cohorts
+
+```{r}
+set.seed(SEED)
+
+suppressPackageStartupMessages({ library(Biobase) })
+od <- out_dir("02_cohorts")
+
+field <- function(pd, key) {                    # exact characteristic key only
+  cc <- paste0(key, ":ch1")
+  check(cc %in% colnames(pd), sprintf("characteristic '%s' not found", key))
+  trimws(as.character(pd[[cc]]))
+}
+to_months <- function(x, unit) switch(unit, days = x / 30.4375, months = x, years = x * 12,
+                                       stop("unknown time unit ", unit))
+
+cohort_rows <- list()
+for (co in names(COHORT)) {
+  hr(co); cf <- COHORT[[co]]
+  check(!is.null(SCALE[[co]]), paste("SCALE not set for", co, "- complete the audit first"))
+  gl <- readRDS(file.path("data/raw", paste0(co, "_eset.rds")))
+  g  <- if (length(gl) == 1) gl[[1]] else gl[[grep(cf$platform, names(gl))[1]]]
+  check(annotation(g) == cf$platform, sprintf("%s platform %s != expected %s", co, annotation(g), cf$platform))
+  pd <- pData(g)
+  n0 <- ncol(g)
+
+  # ---- clinical table from audited field names ----
+  clin <- data.frame(sample = colnames(g), title = pd$title)
+  for (v in names(cf$fields)) clin[[v]] <- field(pd, cf$fields[[v]])
+  if (!is.null(cf$numeric)) for (v in cf$numeric) clin[[v]] <- suppressWarnings(as.numeric(clin[[v]]))
+  if (!is.null(cf$derive)) clin <- eval(substitute(within(clin, X), list(X = cf$derive)))
+
+  # ---- eligibility (HGSOC etc.), logged per excluded sample ----
+  elig <- if (is.null(cf$eligible)) rep(TRUE, n0) else eval(cf$eligible, clin)
+  elig[is.na(elig)] <- FALSE
+  log_exclusion(co, clin$sample[!elig], cf$eligible_text)
+  clin <- clin[elig, ]; say("%s eligible: %d of %d", co, nrow(clin), n0)
+
+  # ---- endpoint ----
+  ep <- ENDPOINT[[co]]
+  if (!is.null(ep) && !is.null(ep$time)) {
+    t  <- suppressWarnings(as.numeric(field(pd, ep$time)[elig]))
+    ev <- field(pd, ep$event)[elig]
+    clin$os_month <- to_months(t, ep$time_unit)
+    clin$os_event <- ifelse(ev %in% ep$event_code$event, 1L,
+                     ifelse(ev %in% ep$event_code$censor, 0L, NA_integer_))
+    unk <- setdiff(unique(ev), c(ep$event_code$event, ep$event_code$censor))
+    if (length(unk)) say("  event values not mapped (-> NA): %s", paste(unk, collapse = ", "))
+    bad <- !is.finite(clin$os_month) | is.na(clin$os_event) | clin$os_month <= 0
+    log_exclusion(co, clin$sample[bad], "missing/invalid survival time or status (kept for non-survival analyses)")
+    clin$survival_usable <- !bad
+    say("  survival usable %d, events %d, median follow-up (reverse KM) %.1f months",
+        sum(!bad), sum(clin$os_event[!bad]), median_followup(clin$os_month[!bad], clin$os_event[!bad]))
+  }
+
+  # ---- expression: scale decision, then probe collapse ----
+  ex <- exprs(g)[, clin$sample, drop = FALSE]
+  if (SCALE[[co]] == "linear_to_log2") { ex[ex < 0] <- 0; ex <- log2(ex + 1) }
+  # sample-level rule first: a sample missing >10% of probes is excluded, not imputed
+  s_na <- colMeans(!is.finite(ex))
+  if (any(s_na > MAX_PROBE_NA)) {
+    bad_s <- names(s_na)[s_na > MAX_PROBE_NA]
+    say("  excluding %d sample(s) with >%.0f%% missing expression: %s", length(bad_s), 100 * MAX_PROBE_NA,
+        paste(sprintf("%s (%.0f%%)", bad_s, 100 * s_na[bad_s]), collapse = ", "))
+    log_exclusion(co, bad_s, sprintf(">%.0f%% of expression values missing", 100 * MAX_PROBE_NA))
+    ex <- ex[, !colnames(ex) %in% bad_s, drop = FALSE]; clin <- clin[!clin$sample %in% bad_s, ]
+  }
+  na_frac <- rowMeans(!is.finite(ex))
+  if (any(na_frac > 0)) {
+    drop <- na_frac > MAX_PROBE_NA
+    say("  missing values: %d probes with any NA; %d dropped (>%.0f%% NA); %d values imputed by probe median",
+        sum(na_frac > 0), sum(drop), 100 * MAX_PROBE_NA, sum(!is.finite(ex[!drop, ])))
+    log_decision("02", paste(co, "missing values"), sprintf("%d probes dropped, %d values median-imputed",
+                 sum(drop), sum(!is.finite(ex[!drop, ]))))
+    ex <- ex[!drop, , drop = FALSE]
+    med <- apply(ex, 1, median, na.rm = TRUE); ii <- which(!is.finite(ex), arr.ind = TRUE)
+    ex[ii] <- med[ii[, 1]]
+  }
+  sym <- fData(g)[rownames(ex), cf$symbol_col]
+  check(!is.null(sym), paste("symbol column", cf$symbol_col, "absent"))
+  ex <- collapse_to_symbol(ex, sym, co)
+  nas <- rowSums(!is.finite(ex))
+  if (any(nas > 0)) { say("  dropping %d genes with missing values", sum(nas > 0)); ex <- ex[nas == 0, ] }
+  check(identical(colnames(ex), clin$sample), "expression/clinical sample order mismatch")
+  rownames(clin) <- clin$sample
+  saveRDS(list(expr = ex, clin = clin, platform = cf$platform), file.path("data/processed", paste0(co, ".rds")))
+  log_decision("02", paste(co, "scale"), SCALE[[co]], "see results/01_audit/scale_audit.csv")
+
+  cohort_rows[[co]] <- data.table(
+    cohort = co, role = ROLES[[co]], platform = cf$platform, downloaded = n0, eligible = nrow(clin),
+    genes = nrow(ex),
+    survival_usable = if (!is.null(clin$survival_usable)) sum(clin$survival_usable) else NA,
+    events = if (!is.null(clin$os_event)) sum(clin$os_event[clin$survival_usable]) else NA,
+    median_fu_months = if (!is.null(clin$os_month))
+      round(median_followup(clin$os_month[clin$survival_usable], clin$os_event[clin$survival_usable]), 1) else NA,
+    covariates = paste(setdiff(names(cf$fields), c("tissue")), collapse = ","))
+}
+tab <- rbindlist(cohort_rows, fill = TRUE)
+print(tab); fwrite(tab, file.path(od, "cohort_table_geo.csv"))
+
+# ---- diagnostic PCA: raw log2 scale vs per-cohort z-score ----------
+# This is a DIAGNOSTIC only. Per-cohort centring removes cohort means by
+# construction, so overlap afterwards is not evidence of batch removal.
+eds <- lapply(names(COHORT), function(co) readRDS(file.path("data/processed", paste0(co, ".rds")))$expr)
+names(eds) <- names(COHORT)
+common <- Reduce(intersect, lapply(eds, rownames))
+say("genes common to all GEO cohorts: %d", length(common))
+pca_plot <- function(mats, title) {
+  m  <- do.call(cbind, lapply(mats, function(x) x[common, ]))
+  hv <- order(-matrixStats::rowVars(m))[1:2000]
+  pc <- prcomp(t(m[hv, ]))
+  ve <- round(100 * pc$sdev[1:2]^2 / sum(pc$sdev^2), 1)
+  ggplot(data.frame(PC1 = pc$x[, 1], PC2 = pc$x[, 2], cohort = rep(names(mats), sapply(mats, ncol))),
+         aes(PC1, PC2, colour = cohort)) + geom_point(size = .9, alpha = .7) +
+    labs(title = title, x = paste0("PC1 (", ve[1], "%)"), y = paste0("PC2 (", ve[2], "%)"))
+}
+p1 <- pca_plot(eds, "log2 expression (platform effects visible)")
+p2 <- pca_plot(lapply(eds, function(x) t(scale(t(x[common, ])))), "per-cohort gene z-score (diagnostic)")
+save_plot(patchwork::wrap_plots(p1, p2, ncol = 2), file.path(od, "pca_diagnostic.png"), 11, 4.2)
+say("Done.")
+end_step()
+```
+
+## TCGA-OV expression, survival and copy number
+
+```{r}
+set.seed(SEED)
+
+suppressPackageStartupMessages({ library(TCGAbiolinks); library(SummarizedExperiment) })
+od <- out_dir("03_tcga")
+gdc_dir <- "data/raw/GDCdata"
+
+# ---------------- RNA-seq ----------------
+rna_rds <- "data/raw/TCGA_OV_rna_se.rds"
+check(file.exists(rna_rds), sprintf("%s missing - put the data folder next to this notebook (see data/README.md)", rna_rds))
+se <- readRDS(rna_rds)
+cd <- as.data.frame(colData(se))
+say("TCGA RNA: %d genes x %d aliquots; sample types: %s", nrow(se), ncol(se),
+    paste(names(table(cd$sample_type)), table(cd$sample_type), collapse = "; "))
+
+# one primary tumour (code 01) per patient; rule: lexicographically first barcode
+bc   <- colnames(se)
+pt   <- substr(bc, 1, 12); stype <- substr(bc, 14, 15)
+prim <- stype == "01"
+log_exclusion("TCGA_OV", bc[!prim], "not primary tumour (sample type != 01)")
+ord  <- order(pt, bc)
+keep <- rep(FALSE, length(bc)); seen <- character(0)
+for (i in ord) if (prim[i] && !(pt[i] %in% seen)) { keep[i] <- TRUE; seen <- c(seen, pt[i]) }
+log_exclusion("TCGA_OV", bc[prim & !keep], "duplicate primary aliquot for patient (kept first barcode)")
+se <- se[, keep]; colnames(se) <- substr(colnames(se), 1, 12)
+check(!anyDuplicated(colnames(se)), "duplicate patients remain")
+
+rd  <- as.data.frame(rowData(se))
+sym <- rd$gene_name
+counts <- assay(se, "unstranded"); tpm <- assay(se, "tpm_unstrand")
+pc <- rd$gene_type == "protein_coding"
+say("protein-coding genes: %d (expression restricted to these; lncRNA etc. not on arrays)", sum(pc))
+tpm <- tpm[pc, ]; counts <- counts[pc, ]; sym <- sym[pc]
+lt  <- collapse_to_symbol(log2(tpm + 1), sym, "TCGA_OV")
+cnt <- counts[match(rownames(lt), sym), ]; rownames(cnt) <- rownames(lt)
+
+# ---------------- curated clinical endpoints (TCGA-CDR) ----------------
+cdr_file <- "data/raw/TCGA-CDR-SupplementalTableS1.xlsx"
+check(file.exists(cdr_file), sprintf("%s missing - put the data folder next to this notebook (see data/README.md)", cdr_file))
+cdr <- NULL
+if (file.exists(cdr_file)) {
+  cdr <- as.data.frame(readxl::read_excel(cdr_file, sheet = 1, guess_max = 20000))
+  if (!"bcr_patient_barcode" %in% names(cdr)) { say("CDR file not as expected; ignoring"); cdr <- NULL }
+}
+if (!is.null(cdr)) {
+  cdr <- cdr[cdr$type == "OV", ]
+  clin <- data.frame(sample = cdr$bcr_patient_barcode,
+                     age = suppressWarnings(as.numeric(cdr$age_at_initial_pathologic_diagnosis)),
+                     stage = cdr$clinical_stage, grade = cdr$histological_grade,
+                     histology = cdr$histological_type,
+                     os_month = suppressWarnings(as.numeric(cdr$OS.time)) / 30.4375,
+                     os_event = suppressWarnings(as.integer(cdr$OS)),
+                     pfi_month = suppressWarnings(as.numeric(cdr$PFI.time)) / 30.4375,
+                     pfi_event = suppressWarnings(as.integer(cdr$PFI)))
+  log_decision("03", "TCGA endpoint source", "TCGA-CDR (Liu 2018) OS / PFI", cdr_file)
+} else stop("TCGA-CDR file not as expected")
+# Residual disease: the original run looked this up in the GDC clinical table, which had
+# no residual-disease field, so residual disease was not used for TCGA-OV. That online
+# lookup is omitted here so the notebook needs no internet access.
+fwrite(as.data.table(table(grade = clin$grade, useNA = "ifany")), file.path(od, "tcga_grade_counts.csv"))
+
+# eligibility: serous, not low grade (G1/GB). Missing/GX grade retained (logged).
+lowg <- clin$grade %in% c("G1", "GB")
+log_exclusion("TCGA_OV", clin$sample[lowg], "low grade (G1/GB)")
+clin <- clin[!lowg, ]
+both <- intersect(colnames(lt), clin$sample)
+log_exclusion("TCGA_OV", setdiff(colnames(lt), clin$sample), "RNA-seq without eligible clinical record")
+lt <- lt[, both]; cnt <- cnt[, both]; clin <- clin[match(both, clin$sample), ]
+rownames(clin) <- clin$sample
+clin$survival_usable <- is.finite(clin$os_month) & clin$os_month > 0 & !is.na(clin$os_event)
+say("TCGA eligible with RNA: %d; survival usable %d; events %d; median FU %.1f mo",
+    nrow(clin), sum(clin$survival_usable), sum(clin$os_event[clin$survival_usable]),
+    median_followup(clin$os_month[clin$survival_usable], clin$os_event[clin$survival_usable]))
+saveRDS(list(expr = lt, counts = cnt, clin = clin, platform = "RNA-seq STAR"), "data/processed/TCGA_OV.rds")
+
+# ---------------- gene-level copy number ----------------
+cnv_rds <- "data/processed/TCGA_OV_cnv.rds"
+if (!file.exists(cnv_rds)) {
+  cn_se_file <- "data/raw/TCGA_OV_cn_se.rds"   # gene-level copy number (ABSOLUTE LiftOver), prepared from the GDC
+  check(file.exists(cn_se_file), sprintf("%s missing - put the data folder next to this notebook (see data/README.md)", cn_se_file))
+  se_cn <- readRDS(cn_se_file)
+  cn <- assay(se_cn, "copy_number")
+  rr <- tryCatch(as.data.frame(rowRanges(se_cn)), error = function(e) as.data.frame(rowData(se_cn)))
+  if (!"gene_name" %in% names(rr)) rr$gene_name <- as.data.frame(rowData(se_cn))$gene_name
+  for (v in c("seqnames", "start")) if (!v %in% names(rr)) rr[[v]] <- NA
+  b  <- colnames(cn); keep <- substr(b, 14, 15) == "01" & !duplicated(substr(b, 1, 12))
+  cn <- cn[, keep]; colnames(cn) <- substr(colnames(cn), 1, 12)
+  ok <- !is.na(rr$gene_name) & !duplicated(rr$gene_name)
+  cn <- cn[ok, ]; rownames(cn) <- rr$gene_name[ok]
+  saveRDS(list(cn = cn, workflow = attr(se_cn, "workflow"),
+               genes = as.data.frame(rr)[ok, c("gene_name", "seqnames", "start")]), cnv_rds)
+}
+cnv <- readRDS(cnv_rds)
+say("CN (%s): %d genes x %d patients; matched to RNA: %d", cnv$workflow, nrow(cnv$cn), ncol(cnv$cn),
+    length(intersect(colnames(cnv$cn), colnames(lt))))
+fwrite(data.table(item = c("rna_patients", "survival_usable", "events", "cn_patients", "rna_and_cn", "cn_workflow"),
+                  value = c(ncol(lt), sum(clin$survival_usable), sum(clin$os_event[clin$survival_usable]),
+                            ncol(cnv$cn), length(intersect(colnames(cnv$cn), colnames(lt))), cnv$workflow)),
+       file.path(od, "tcga_audit.csv"))
+end_step()
+```
+
+## Build the gene panels
+
+```{r}
+set.seed(SEED)
+
+od <- out_dir("04_panel")
+
+mast <- fread("data/reference/ecDNA_gene_master_list.csv")
+core <- fread("data/reference/ecDNA_gene_core_list.csv")
+check(!anyDuplicated(mast$gene), "duplicate genes in master list")
+check(all(core$gene %in% mast$gene), "core genes missing from master")
+
+# ---- provenance of each source label (from the reference publications;
+#      column 'to_verify' lists what must still be checked in the original
+#      supplementary tables before stronger claims are made) ----
+prov <- data.table(
+  source = c("Bailey2024_ecDNA_oncogenes", "Bailey2024_immunomodulatory_on_ecDNA",
+             "Kim2024_ecDNA_oncogenes", "Lv2025_UC_ecDNA", "Wang2024_circular_enriched"),
+  publication = c("Bailey et al. 2024 Nature 635:193", "Bailey et al. 2024 Nature 635:193",
+                  "Kim et al. 2024 Nat Genet 56:2447", "Lv et al. 2025 Cancer Discov 15:1225",
+                  "Wang et al. 2024 Nat Commun 15:1515"),
+  evidence_type = c("WGS amplicon reconstruction (structural)", "WGS amplicon reconstruction (structural); immune annotation by authors",
+                    "WGS amplicon reconstruction (structural)", "ecDNA-resident genes in urothelial carcinoma (structural, single cancer type)",
+                    "computational ecDNA prediction; genes enriched on circular amplicons"),
+  cancer_context = c("pan-cancer (100,000 Genomes)", "pan-cancer (100,000 Genomes)", "multi-cancer",
+                     "urothelial carcinoma only", "pan-cancer (TCGA etc.)"),
+  to_verify = "supplementary table ID, inclusion threshold, whether passenger genes on amplicons are included")
+prov[, n_genes := sapply(source, function(s) sum(grepl(s, mast$sources, fixed = TRUE)))]
+fwrite(prov, file.path(od, "catalogue_source_provenance.csv"))
+
+# ---- source overlap vs chance (is Lv corroboration informative?) ----
+G <- 19000   # approx. protein-coding genome size used as the background
+L <- mast[grepl("Lv2025", sources), gene]
+ovl <- rbindlist(lapply(setdiff(prov$source, "Lv2025_UC_ecDNA"), function(s) {
+  S <- mast[grepl(s, sources, fixed = TRUE), gene]; k <- length(intersect(S, L))
+  data.table(source = s, n = length(S), also_in_Lv = k, frac = round(k / length(S), 3),
+             expected_frac = round(length(L) / G, 3),
+             enrichment_p = phyper(k - 1, length(L), G - length(L), length(S), lower.tail = FALSE))
+}))
+print(ovl); fwrite(ovl, file.path(od, "source_overlap_with_Lv2025.csv"))
+
+# ---- measurability ----
+cohorts <- c("GSE32062", "TCGA_OV", "GSE140082", "GSE26712", "GSE9891")
+genes_in <- lapply(cohorts, function(co) rownames(readRDS(file.path("data/processed", paste0(co, ".rds")))$expr))
+names(genes_in) <- cohorts
+univ <- Reduce(intersect, genes_in)
+say("genes measured in all 5 bulk cohorts: %d", length(univ))
+cov <- rbindlist(lapply(cohorts, function(co) data.table(
+  cohort = co, genes = length(genes_in[[co]]),
+  core_measured = sum(core$gene %in% genes_in[[co]]),
+  master_measured = sum(mast$gene %in% genes_in[[co]]))))
+cov <- rbind(cov, data.table(cohort = "ALL", genes = length(univ), core_measured = sum(core$gene %in% univ),
+                             master_measured = sum(mast$gene %in% univ)))
+print(cov); fwrite(cov, file.path(od, "panel_coverage_by_cohort.csv"))
+# core genes missing anywhere: which cohort loses them (platform coverage, e.g. GPL96)
+miss <- core[!gene %in% univ, .(gene, missing_in = sapply(gene, function(g)
+  paste(names(genes_in)[!sapply(genes_in, function(x) g %in% x)], collapse = ",")))]
+fwrite(miss, file.path(od, "core_genes_not_measurable.csv"))
+
+# ---- panels ----
+nonLv <- function(s) length(setdiff(strsplit(s, "|", fixed = TRUE)[[1]], "Lv2025_UC_ecDNA"))
+core[, n_sources_excl_Lv := sapply(sources, nonLv)]
+panels <- list(
+  core_all     = intersect(core$gene, univ),
+  core_strict  = intersect(core[n_sources_excl_Lv >= 2, gene], univ),
+  core_immuno  = intersect(core[immunomodulatory == TRUE, gene], univ),
+  core_nonimmuno = intersect(core[immunomodulatory == FALSE, gene], univ),
+  master_all   = intersect(mast$gene, univ))
+print(sapply(panels, length))
+saveRDS(list(panels = panels, universe = univ), "data/processed/panels.rds")
+fwrite(merge(core, data.table(gene = panels$core_all, measurable_all = TRUE), all.x = TRUE),
+       file.path(od, "ovarian_candidate_table.csv"))
+fwrite(data.table(panel = names(panels), n_genes = sapply(panels, length)), file.path(od, "panel_sizes.csv"))
+log_decision("04", "primary panel", sprintf("core_all, %d genes measurable in all bulk cohorts", length(panels$core_all)))
+end_step()
+```
+
+## Tumour versus normal tissue
+
+```{r}
+set.seed(SEED)
+
+suppressPackageStartupMessages({ library(limma); library(Biobase); library(fgsea); library(msigdbr) })
+od <- out_dir("05_de")
+
+cf <- COHORT$GSE26712
+gl <- readRDS("data/raw/GSE26712_eset.rds"); g <- gl[[1]]
+tissue <- trimws(pData(g)[[paste0(cf$fields$tissue, ":ch1")]])
+grp <- factor(ifelse(grepl("normal", tissue, ignore.case = TRUE), "Normal", "Tumour"), c("Normal", "Tumour"))
+print(table(grp))
+ex <- exprs(g); if (SCALE$GSE26712 == "linear_to_log2") { ex[ex < 0] <- 0; ex <- log2(ex + 1) }
+ex <- collapse_to_symbol(ex, fData(g)[[cf$symbol_col]], "GSE26712")
+
+design <- model.matrix(~ grp)
+fit <- eBayes(lmFit(ex, design), trend = TRUE, robust = TRUE)
+res <- topTable(fit, coef = "grpTumour", number = Inf, sort.by = "P")
+res$gene <- rownames(res)
+fwrite(res, file.path(od, "DE_GSE26712_tumour_vs_OSE.csv"))
+n_fdr <- sum(res$adj.P.Val < .05); n_fdr_fc <- sum(res$adj.P.Val < .05 & abs(res$logFC) > 1)
+n_paper <- sum(res$P.Value < .05 & abs(res$logFC) > 2)
+say("FDR<0.05: %d genes; FDR<0.05 & |logFC|>1: %d; reference-paper rule (p<0.05 & |logFC|>2, exploratory): %d",
+    n_fdr, n_fdr_fc, n_paper)
+
+pn <- readRDS("data/processed/panels.rds"); core <- intersect(pn$panels$core_all, rownames(res))
+res$in_core <- res$gene %in% core
+res$sig <- with(res, ifelse(adj.P.Val < .05 & abs(logFC) > 1, ifelse(logFC > 0, "Up", "Down"), "ns"))
+lab <- head(res[res$in_core & res$sig != "ns", ], 15)
+p <- ggplot(res, aes(logFC, -log10(P.Value))) +
+  geom_point(aes(colour = sig), size = .6, alpha = .6) +
+  geom_point(data = res[res$in_core, ], shape = 21, size = 1.3, colour = "black", stroke = .3) +
+  ggrepel::geom_text_repel(data = lab, aes(label = gene), size = 2.6, max.overlaps = 20) +
+  scale_colour_manual(values = c(Up = "#c0392b", Down = "#2874a6", ns = "grey80")) +
+  geom_vline(xintercept = c(-1, 1), linetype = 2, colour = "grey50") +
+  labs(title = sprintf("GSE26712: %d tumours vs %d OSE", sum(grp == "Tumour"), sum(grp == "Normal")),
+       subtitle = "Coloured: FDR<0.05 & |log2FC|>1; outlined: core ecDNA panel genes",
+       x = "log2 fold change (tumour / OSE)", y = "-log10 p")
+save_plot(p, file.path(od, "volcano.png"), 6.5, 5)
+
+# ---- overlap with the panel: hypergeometric on the MEASURED universe ----
+ovl <- rbindlist(lapply(list(fdr_fc1 = res$gene[res$sig != "ns"],
+                             paper_rule = res$gene[res$P.Value < .05 & abs(res$logFC) > 2]), function(d) {
+  q <- length(intersect(d, core)); m <- length(core); N <- nrow(res)
+  data.table(n_DE = length(d), n_core = m, overlap = q, expected = round(length(d) * m / N, 1),
+             p_enrich = phyper(q - 1, m, N - m, length(d), lower.tail = FALSE),
+             up = sum(res$logFC[res$gene %in% intersect(d, core)] > 0))
+}), idcol = "threshold")
+print(ovl); fwrite(ovl, file.path(od, "panel_overlap.csv"))
+
+# ---- competitive gene-set test that accounts for inter-gene correlation ----
+idx <- lapply(pn$panels, function(s) which(rownames(ex) %in% s))
+cam <- camera(ex, idx, design, contrast = "grpTumour", inter.gene.cor = NA)
+cam$panel <- rownames(cam); print(cam); fwrite(cam, file.path(od, "camera_panels.csv"))
+
+# ---- Hallmark GSEA on the moderated t ranking ----
+hs <- get_msig("H")
+rk <- setNames(res$t, res$gene)
+gs <- fgsea(hs, rk, minSize = 15, maxSize = 500, eps = 0)
+gs <- gs[order(padj)]; fwrite(gs[, -"leadingEdge"], file.path(od, "fgsea_hallmark_tumour_vs_OSE.csv"))
+top <- head(gs[padj < .05][order(NES)], 25)
+if (nrow(top)) save_plot(ggplot(top, aes(NES, reorder(pathway, NES), fill = NES > 0)) + geom_col() +
+  scale_fill_manual(values = c(`TRUE` = "#c0392b", `FALSE` = "#2874a6"), guide = "none") +
+  labs(y = NULL, title = "Hallmark GSEA, tumour vs OSE (FDR<0.05)"), file.path(od, "fgsea_hallmark.png"), 7, 6)
+
+# ---- heatmap of DE core-panel genes ----
+hg <- res$gene[res$in_core & res$sig != "ns"]
+if (length(hg) >= 2) {
+  z <- t(scale(t(ex[hg, order(grp)])))
+  z[z > 3] <- 3; z[z < -3] <- -3
+  # pheatmap writes the file itself (8 x 6 in at 300 dpi), so the plot is saved when knitting too
+  pheatmap::pheatmap(z, cluster_cols = FALSE, show_colnames = FALSE, fontsize_row = 6,
+                     annotation_col = data.frame(group = sort(grp), row.names = colnames(z)),
+                     main = "Core ecDNA panel genes DE (FDR<0.05, |log2FC|>1)",
+                     filename = file.path(od, "heatmap_DE_core_genes.png"), width = 8, height = 6)
+}
+pn$panels$core_DEfiltered <- intersect(res$gene[res$sig != "ns"], pn$panels$core_all)
+saveRDS(pn, "data/processed/panels.rds")
+say("DE-filtered sensitivity panel: %d genes", length(pn$panels$core_DEfiltered))
+end_step()
+```
+
+## Train the survival models and freeze the final model
+
+```{r}
+set.seed(SEED)
+
+suppressPackageStartupMessages({ library(survival); library(glmnet); library(randomForestSRC) })
+od <- out_dir("06_model")
+set.seed(SEED)
+
+tr <- readRDS("data/processed/GSE32062.rds")
+pn <- readRDS("data/processed/panels.rds")
+cl <- tr$clin[tr$clin$survival_usable, ]
+X0 <- tr$expr[, cl$sample]
+y  <- Surv(cl$os_month, cl$os_event)
+say("training: %d patients, %d events, median FU %.1f mo", nrow(cl), sum(cl$os_event),
+    median_followup(cl$os_month, cl$os_event))
+
+# clinical covariates: keep those with >=2 levels and <20% missing
+clin_vars <- intersect(c("stage", "debulk", "age"), names(cl))
+clin_vars <- clin_vars[sapply(clin_vars, function(v) mean(is.na(cl[[v]]) | cl[[v]] == "") < .2 &&
+                                                     length(unique(na.omit(cl[[v]]))) > 1)]
+if ("stage" %in% clin_vars) cl$stage <- ifelse(grepl("IV", cl$stage), "IV", "I-III")   # same coarse coding as step 07
+for (v in setdiff(clin_vars, "age")) cl[[v]] <- factor(cl[[v]])
+say("clinical covariates: %s", paste(clin_vars, collapse = ", "))
+print(lapply(cl[clin_vars], table, useNA = "ifany"))
+
+cidx <- function(time, event, risk) {
+  if (sd(risk) == 0) return(0.5)
+  unname(concordance(Surv(time, event) ~ risk, reverse = TRUE)$concordance)
+}
+
+# ---------- model fitters (all preprocessing inside) ----------
+fit_enet <- function(Xtr, ytr, alphas = ENET_ALPHAS, foldid = NULL) {
+  zs <- zfit(Xtr); Z <- t(zapply(Xtr, zs))
+  if (is.null(foldid)) foldid <- sample(rep_len(1:INNER_FOLDS, nrow(Z)))
+  cvs <- lapply(alphas, function(a) cv.glmnet(Z, ytr, family = "cox", alpha = a, foldid = foldid))
+  best <- which.min(sapply(cvs, function(cv) min(cv$cvm)))
+  cv <- cvs[[best]]
+  b  <- as.matrix(coef(cv, s = "lambda.min"))[, 1]
+  list(type = "enet", z = zs, beta = b[b != 0], alpha = alphas[best], lambda = cv$lambda.min,
+       genes = rownames(Xtr))
+}
+pred_enet <- function(m, Xte, z = m$z) {
+  if (!length(m$beta)) return(rep(0, ncol(Xte)))
+  Z <- zapply(Xte[names(m$beta), , drop = FALSE], lapply(z, function(v) v[names(m$beta)]))
+  drop(crossprod(Z, m$beta))
+}
+fit_rsf <- function(Xtr, ytr, grid = RSF_GRID) {
+  zs <- zfit(Xtr); Z <- as.data.frame(t(zapply(Xtr, zs)))
+  colnames(Z) <- make.names(colnames(Z)); d <- cbind(time = ytr[, 1], status = ytr[, 2], Z)
+  grid <- grid[grid$mtry <= ncol(Z), ]
+  err <- apply(grid, 1, function(g) tail(rfsrc(Surv(time, status) ~ ., d, ntree = 300, mtry = g[["mtry"]],
+                        nodesize = g[["nodesize"]], seed = -SEED)$err.rate, 1))
+  g <- grid[which.min(err), ]
+  f <- rfsrc(Surv(time, status) ~ ., d, ntree = RSF_NTREE, mtry = g$mtry, nodesize = g$nodesize,
+             importance = "permute", seed = -SEED)
+  list(type = "rsf", z = zs, forest = f, mtry = g$mtry, nodesize = g$nodesize, genes = rownames(Xtr))
+}
+pred_rsf <- function(m, Xte, z = m$z) {
+  Z <- as.data.frame(t(zapply(Xte[m$genes, , drop = FALSE], z))); colnames(Z) <- make.names(colnames(Z))
+  predict(m$forest, Z)$predicted          # ensemble mortality: higher = higher risk
+}
+
+# ---------- outer repeated CV ----------
+panel <- intersect(pn$panels$core_all, rownames(X0))
+X <- X0[panel, ]
+say("primary panel: %d genes", length(panel))
+strat_folds <- function(ev, k) { f <- integer(length(ev))
+  for (e in 0:1) { i <- which(ev == e); f[i] <- sample(rep_len(1:k, length(i))) }; f }
+
+cv_rows <- list(); sel <- list(); vimp <- list()
+for (r in 1:OUTER_REPEATS) {
+  folds <- strat_folds(cl$os_event, OUTER_FOLDS)
+  for (k in 1:OUTER_FOLDS) {
+    te <- folds == k; trn <- !te
+    me <- fit_enet(X[, trn], y[trn]); re <- pred_enet(me, X[, te], me$z)
+    mr <- fit_rsf(X[, trn], y[trn]);  rr <- pred_rsf(mr, X[, te], mr$z)
+    rc <- NA
+    if (length(clin_vars)) {
+      dtr <- cl[trn, clin_vars, drop = FALSE]; dte <- cl[te, clin_vars, drop = FALSE]
+      cm <- coxph(as.formula(paste("y[trn] ~", paste(clin_vars, collapse = "+"))), data = dtr)
+      rc <- predict(cm, newdata = dte, type = "lp")
+    }
+    cv_rows[[length(cv_rows) + 1]] <- data.table(repeat_ = r, fold = k,
+      C_enet = cidx(cl$os_month[te], cl$os_event[te], re),
+      C_rsf  = cidx(cl$os_month[te], cl$os_event[te], rr),
+      C_clin = if (length(clin_vars)) cidx(cl$os_month[te][!is.na(rc)], cl$os_event[te][!is.na(rc)], rc[!is.na(rc)]) else NA,
+      enet_n_genes = length(me$beta), enet_alpha = me$alpha, rsf_mtry = mr$mtry, rsf_nodesize = mr$nodesize)
+    sel[[length(sel) + 1]] <- names(me$beta)
+    vi <- mr$forest$importance; vimp[[length(vimp) + 1]] <- names(sort(vi, decreasing = TRUE))[1:20]
+    say("repeat %d fold %d: C enet %.3f (%d genes) | rsf %.3f | clin %s", r, k,
+        tail(cv_rows, 1)[[1]]$C_enet, length(me$beta), tail(cv_rows, 1)[[1]]$C_rsf,
+        format(round(tail(cv_rows, 1)[[1]]$C_clin, 3)))
+  }
+}
+cvt <- rbindlist(cv_rows); fwrite(cvt, file.path(od, "outer_cv_folds.csv"))
+summ <- cvt[, .(model = c("elastic-net Cox", "random survival forest", "clinical Cox"),
+                mean_C = c(mean(C_enet), mean(C_rsf), mean(C_clin, na.rm = TRUE)),
+                sd_C   = c(sd(C_enet), sd(C_rsf), sd(C_clin, na.rm = TRUE)),
+                q025 = c(quantile(C_enet, .025), quantile(C_rsf, .025), quantile(C_clin, .025, na.rm = TRUE)),
+                q975 = c(quantile(C_enet, .975), quantile(C_rsf, .975), quantile(C_clin, .975, na.rm = TRUE)))]
+print(summ); fwrite(summ, file.path(od, "outer_cv_summary.csv"))
+p <- ggplot(melt(cvt[, .(C_enet, C_rsf, C_clin)], measure.vars = 1:3), aes(variable, value)) +
+  geom_boxplot(outlier.shape = NA) + geom_jitter(width = .15, size = .8, alpha = .5) +
+  geom_hline(yintercept = .5, linetype = 2) +
+  scale_x_discrete(labels = c("Elastic-net Cox", "Random survival forest", "Clinical Cox")) +
+  labs(x = NULL, y = "Outer-fold Harrell C", title = sprintf("GSE32062 nested CV (%dx%d-fold)", OUTER_REPEATS, OUTER_FOLDS))
+save_plot(p, file.path(od, "outer_cv_cindex.png"), 5.5, 4.2)
+
+# feature stability
+fs <- data.table(gene = unlist(sel))[, .(freq = .N / length(sel)), by = gene][order(-freq)]
+fwrite(fs, file.path(od, "enet_selection_frequency.csv"))
+fv <- data.table(gene = unlist(vimp))[, .(freq_top20 = .N / length(vimp)), by = gene][order(-freq_top20)]
+fwrite(fv, file.path(od, "rsf_top20_vimp_frequency.csv"))
+
+# ---------- sensitivity panels & random-panel null (elastic net, single 5-fold CV) ----------
+quick_cv <- function(genes, folds) {
+  Xg <- X0[genes, ]
+  # mean of per-fold C (each fold has its own fitted model, so scores are not pooled)
+  mean(sapply(1:5, function(k) { te <- folds == k
+    m <- fit_enet(Xg[, !te], y[!te], alphas = 0.5)
+    cidx(cl$os_month[te], cl$os_event[te], pred_enet(m, Xg[, te])) }))
+}
+set.seed(SEED + 1); f5 <- strat_folds(cl$os_event, 5)
+sens <- rbindlist(lapply(names(pn$panels), function(p) {
+  g <- intersect(pn$panels[[p]], rownames(X0))
+  data.table(panel = p, n_genes = length(g), cv_C = if (length(g) >= 2) quick_cv(g, f5) else NA)
+}))
+print(sens); fwrite(sens, file.path(od, "sensitivity_panels_oofC.csv"))
+univ <- intersect(pn$universe, rownames(X0))
+null_C <- sapply(1:N_RANDOM_SIGNATURES, function(i) { set.seed(SEED + 100 + i)
+  quick_cv(sample(univ, length(panel)), f5) })
+obs <- sens[panel == "core_all", cv_C]
+nl <- data.table(null_C = null_C); fwrite(nl, file.path(od, "random_panel_null.csv"))
+emp_p <- (1 + sum(null_C >= obs)) / (1 + length(null_C))
+say("core_all 5-fold C %.3f vs random panels median %.3f; empirical p = %.3f", obs, median(null_C), emp_p)
+save_plot(ggplot(nl, aes(null_C)) + geom_histogram(bins = 30, fill = "grey70", colour = "grey40") +
+  geom_vline(xintercept = obs, colour = "#c0392b", linewidth = 1) +
+  labs(x = "Mean 5-fold C (elastic net, alpha = 0.5)", y = "Random panels",
+       title = sprintf("ecDNA core panel vs %d random %d-gene panels", N_RANDOM_SIGNATURES, length(panel)),
+       subtitle = sprintf("observed %.3f; empirical p = %.3f", obs, emp_p)),
+  file.path(od, "random_panel_null.png"), 6, 4.2)
+
+# ---------- choose and freeze the final model ----------
+mC <- setNames(summ$mean_C[1:2], c("enet", "rsf"))
+choice <- if (mC["rsf"] - mC["enet"] > MODEL_TIE_MARGIN) "rsf" else "enet"
+say("model choice by prespecified rule: %s", choice)
+set.seed(SEED + 2)
+final <- if (choice == "enet") fit_enet(X, y) else fit_rsf(X, y)
+# both models are refit and stored; the CHOSEN one is the locked primary model
+final_enet <- if (choice == "enet") final else fit_enet(X, y)
+final_rsf  <- if (choice == "rsf") final else fit_rsf(X, y)
+frozen <- list(
+  primary = choice, enet = final_enet, rsf = final_rsf,
+  required_genes = if (choice == "enet") names(final_enet$beta) else final_rsf$genes,
+  scoring_rule = paste("log2 expression -> per-gene z-score WITHIN the scored cohort",
+                       "(cohort-relative; training z statistics are not transferable across platforms)",
+                       "-> enet: sum(beta * z); rsf: ensemble mortality"),
+  training = list(cohort = "GSE32062", n = nrow(cl), events = sum(cl$os_event), panel = panel),
+  created = format(Sys.time()), seed = SEED)
+saveRDS(frozen, "data/processed/frozen_model.rds")
+coefs <- data.table(gene = names(final_enet$beta), beta = final_enet$beta)[order(-abs(beta))]
+fwrite(coefs, file.path(od, "final_enet_coefficients.csv"))
+say("final enet: alpha %.2f, %d genes; rsf: mtry %d nodesize %d", final_enet$alpha,
+    length(final_enet$beta), final_rsf$mtry, final_rsf$nodesize)
+if (nrow(coefs)) save_plot(ggplot(head(coefs, 40), aes(beta, reorder(gene, beta), fill = beta > 0)) + geom_col() +
+  scale_fill_manual(values = c(`TRUE` = "#c0392b", `FALSE` = "#2874a6"), guide = "none") +
+  labs(y = NULL, x = "Cox coefficient (per SD)", title = "Locked elastic-net model (GSE32062)"),
+  file.path(od, "final_enet_coefficients.png"), 5.5, max(3, .14 * min(40, nrow(coefs)) + 1))
+# training-cohort scores (apparent, optimistic - reported only for reference)
+tr_scores <- data.table(sample = cl$sample, enet = pred_enet(final_enet, X, zfit(X)),
+                        rsf = pred_rsf(final_rsf, X, zfit(X)))
+fwrite(tr_scores, file.path(od, "training_scores_apparent.csv"))
+# technical check: does the score differ by hybridisation batch (title suffix d2/R)?
+if (!is.null(cl$batch)) {
+  bt <- data.table(batch = cl$batch, enet = tr_scores$enet, rsf = tr_scores$rsf)
+  bchk <- bt[, .(n = .N, median_enet = median(enet), median_rsf = median(rsf)), by = batch]
+  bchk[, p_wilcox_enet := if (length(unique(bt$batch)) == 2 && sd(bt$enet) > 0) wilcox.test(enet ~ batch, bt)$p.value else NA]
+  bchk[, p_wilcox_rsf := if (length(unique(bt$batch)) == 2) wilcox.test(rsf ~ batch, bt)$p.value else NA]
+  print(bchk); fwrite(bchk, file.path(od, "score_by_batch_check.csv"))
+  sb <- survdiff(y ~ cl$batch); say("OS by batch: log-rank p = %.3g", 1 - pchisq(sb$chisq, 1))
+}
+say("Model frozen.")
+end_step()
+```
+
+## Apply the frozen model once to the validation cohorts
+
+```{r}
+set.seed(SEED)
+
+suppressPackageStartupMessages({ library(survival); library(timeROC); library(randomForestSRC); library(survminer) })
+od <- out_dir("07_validation")
+fz <- readRDS("data/processed/frozen_model.rds")
+pn <- readRDS("data/processed/panels.rds")
+hall <- get_msig("H")
+prolif_genes <- hall$HALLMARK_G2M_CHECKPOINT
+
+within_z <- function(m) { z <- t(scale(t(m))); z[!is.finite(z)] <- 0; z }
+score_cohort <- function(ex) {
+  zs <- zfit(ex)
+  b <- fz$enet$beta; miss <- setdiff(names(b), rownames(ex))
+  enet <- if (length(b)) { g <- intersect(names(b), rownames(ex)); drop(crossprod(within_z(ex[g, , drop = FALSE]), b[g])) } else rep(0, ncol(ex))
+  rg <- fz$rsf$genes; Z <- matrix(0, length(rg), ncol(ex), dimnames = list(rg, colnames(ex)))
+  gg <- intersect(rg, rownames(ex)); Z[gg, ] <- within_z(ex[gg, , drop = FALSE])
+  D <- as.data.frame(t(Z)); colnames(D) <- make.names(colnames(D))
+  rsf <- predict(fz$rsf$forest, D)$predicted
+  core <- intersect(pn$panels$core_all, rownames(ex))
+  data.table(sample = colnames(ex), enet = enet, rsf = rsf,
+             programme = colMeans(within_z(ex[core, ])),
+             prolif = colMeans(within_z(ex[intersect(prolif_genes, rownames(ex)), ])),
+             enet_missing = length(miss), rsf_missing = length(setdiff(rg, rownames(ex))))
+}
+sdz <- function(x) (x - mean(x)) / sd(x)
+
+cohorts <- c("TCGA_OV", "GSE140082", "GSE26712", "GSE32062")   # GSE32062 = apparent (training)
+perf <- list(); allsc <- list()
+for (co in cohorts) {
+  hr(co)
+  d  <- readRDS(file.path("data/processed", paste0(co, ".rds")))
+  cl <- d$clin[d$clin$survival_usable, ]
+  sc <- score_cohort(d$expr[, cl$sample])
+  dd <- cbind(as.data.table(cl), sc[, -"sample"])
+  allsc[[co]] <- dd[, .(cohort = co, sample, os_month, os_event, enet, rsf, programme, prolif)]
+  check(sc$enet_missing[1] == 0, sprintf("%s lacks %d locked enet genes", co, sc$enet_missing[1]))
+  fu <- median_followup(dd$os_month, dd$os_event)
+  say("%s: n=%d events=%d median FU %.1f mo", co, nrow(dd), sum(dd$os_event), fu)
+
+  for (s in c("enet", "rsf", "programme")) {
+    x <- sdz(dd[[s]]); if (!all(is.finite(x))) next
+    # GSE140082: arms differ in outcome -> Cox and C stratified by treatment arm
+    strat <- "arm" %in% names(dd) && length(unique(dd$arm)) > 1
+    dd$x <- x
+    cx <- if (strat) coxph(Surv(os_month, os_event) ~ x + strata(arm), dd) else coxph(Surv(os_month, os_event) ~ x, dd)
+    cc <- if (strat) concordance(Surv(os_month, os_event) ~ x + strata(arm), dd, reverse = TRUE) else
+                     concordance(Surv(os_month, os_event) ~ x, dd, reverse = TRUE)
+    # time-dependent AUC only where follow-up supports the horizon
+    aucs <- sapply(c(24, HORIZON_MONTHS, 60), function(h) {
+      at_risk <- sum(dd$os_month >= h)
+      if (h > max(dd$os_month) || at_risk < 10) return(NA)
+      tr <- timeROC(dd$os_month, dd$os_event, x, cause = 1, times = h, iid = FALSE)
+      unname(tail(tr$AUC, 1)) })
+    grp <- factor(ifelse(x > median(x), "high", "low"), c("low", "high"))
+    lr  <- survdiff(Surv(dd$os_month, dd$os_event) ~ grp)
+    slope <- if (s == "enet") unname(coef(coxph(Surv(os_month, os_event) ~ enet, dd))) else NA
+    perf[[length(perf) + 1]] <- data.table(cohort = co, score = s, n = nrow(dd), events = sum(dd$os_event),
+      median_fu = round(fu, 1), HR_perSD = exp(coef(cx)), HR_lo = exp(confint(cx))[1], HR_hi = exp(confint(cx))[2],
+      p_cox = summary(cx)$coefficients[, "Pr(>|z|)"], C = cc$concordance,
+      C_lo = cc$concordance - 1.96 * sqrt(cc$var), C_hi = cc$concordance + 1.96 * sqrt(cc$var),
+      AUC24 = aucs[1], AUC36 = aucs[2], AUC60 = aucs[3],
+      p_logrank_median = 1 - pchisq(lr$chisq, 1), calibration_slope = slope, stratified_by_arm = strat)
+    if (s == fz$primary || s == "programme") {
+      fit <- survfit(Surv(os_month, os_event) ~ grp, data = data.frame(dd, grp = grp))
+      g <- ggsurvplot(fit, data = data.frame(dd, grp = grp), risk.table = TRUE, pval = TRUE,
+                      palette = c("#2874a6", "#c0392b"), legend.labs = c("low", "high"),
+                      title = sprintf("%s - %s score (median split)", co, s), xlab = "Months",
+                      risk.table.height = .25, ggtheme = theme_bw())
+      png(file.path(od, sprintf("KM_%s_%s.png", co, s)), 1800, 1650, res = 300); print(g); dev.off()
+    }
+  }
+
+  # ---- adjusted models (primary score) ----
+  dd$score <- sdz(dd[[fz$primary]])
+  avail <- intersect(c("age", "stage", "debulk", "residual", "arm"), names(dd))
+  avail <- avail[sapply(avail, function(v) { x <- dd[[v]]; ok <- !is.na(x) & x != ""
+    mean(ok) > .8 && length(unique(x[ok])) > 1 })]
+  # coarse, prespecified recodes to keep events-per-parameter reasonable
+  if ("stage" %in% avail) dd$stage <- factor(ifelse(grepl("IV", dd$stage), "IV", "I-III"))
+  if ("residual" %in% avail) dd$residual <- factor(ifelse(grepl("^No|^0|none", dd$residual, TRUE), "none", "any"))
+  for (v in setdiff(avail, c("age"))) { f <- factor(dd[[v]]); dd[[v]] <- relevel(f, ref = names(which.max(table(f)))) }
+  avail <- avail[sapply(avail, function(v) length(unique(na.omit(dd[[v]]))) > 1)]
+  max_par <- floor(sum(dd$os_event) / 10) - 1
+  avail <- head(avail, max(0, max_par))
+  if (length(avail)) {
+    cc <- dd[complete.cases(dd[, ..avail])]
+    f_clin <- as.formula(paste("Surv(os_month, os_event) ~", paste(avail, collapse = "+")))
+    f_both <- update(f_clin, ~ . + score)
+    m1 <- coxph(f_clin, cc); m2 <- coxph(f_both, cc)
+    lrt <- anova(m1, m2)
+    adj <- as.data.table(summary(m2)$conf.int, keep.rownames = "term")
+    adj[, `:=`(cohort = co, p = summary(m2)$coefficients[, "Pr(>|z|)"])]
+    fwrite(adj, file.path(od, sprintf("adjusted_cox_%s.csv", co)))
+    perf[[length(perf) + 1]] <- data.table(cohort = co, score = "clinical_vs_clinical+score", n = nrow(cc),
+      events = sum(cc$os_event), C_clinical = concordance(m1)$concordance, C_clinical_plus_score = concordance(m2)$concordance,
+      p_cox = lrt[["Pr(>|Chi|)"]][2], HR_perSD = adj[term == "score", `exp(coef)`],
+      HR_lo = adj[term == "score", `lower .95`], HR_hi = adj[term == "score", `upper .95`])
+    say("  adjusted for %s: score HR %.2f (%.2f-%.2f); LRT p %.3g", paste(avail, collapse = ","),
+        adj[term == "score", `exp(coef)`], adj[term == "score", `lower .95`], adj[term == "score", `upper .95`],
+        lrt[["Pr(>|Chi|)"]][2])
+  }
+  # ---- proliferation adjustment: is the score just a proliferation proxy? ----
+  mp <- coxph(Surv(os_month, os_event) ~ score + sdz(prolif), dd)
+  perf[[length(perf) + 1]] <- data.table(cohort = co, score = "score_adj_proliferation", n = nrow(dd),
+    events = sum(dd$os_event), HR_perSD = exp(coef(mp))[1], HR_lo = exp(confint(mp))[1, 1],
+    HR_hi = exp(confint(mp))[1, 2], p_cox = summary(mp)$coefficients[1, "Pr(>|z|)"],
+    rho_score_prolif = cor(dd$score, dd$prolif, method = "spearman"))
+}
+pt <- rbindlist(perf, fill = TRUE)
+pt[, note := fifelse(cohort == "GSE32062", "apparent (training) - optimistic", "independent")]
+print(pt); fwrite(pt, file.path(od, "external_performance.csv"))
+fwrite(rbindlist(allsc), file.path(od, "patient_scores_all_cohorts.csv"))
+
+# ---- forest plot + random-effects pooled HR (independent cohorts only) ----
+fp <- pt[score %in% c(fz$primary, "programme") & cohort != "GSE32062"]
+pool <- fp[, { y <- log(HR_perSD); v <- ((log(HR_hi) - log(HR_lo)) / 3.92)^2; w <- 1 / v
+  fe <- sum(w * y) / sum(w); Q <- sum(w * (y - fe)^2); k <- .N
+  t2 <- max(0, (Q - (k - 1)) / (sum(w) - sum(w^2) / sum(w))); ws <- 1 / (v + t2)
+  re <- sum(ws * y) / sum(ws); se <- sqrt(1 / sum(ws))
+  .(cohort = "Pooled (random effects)", HR_perSD = exp(re), HR_lo = exp(re - 1.96 * se), HR_hi = exp(re + 1.96 * se),
+    I2 = if (Q > 0) max(0, (Q - (k - 1)) / Q) else 0) }, by = score]
+fwrite(pool, file.path(od, "pooled_HR.csv")); print(pool)
+fpp <- rbind(fp[, .(score, cohort, HR_perSD, HR_lo, HR_hi)], pool[, .(score, cohort, HR_perSD, HR_lo, HR_hi)])
+save_plot(ggplot(fpp, aes(HR_perSD, cohort)) + geom_point(aes(shape = grepl("Pooled", cohort)), size = 2.4) +
+  geom_errorbarh(aes(xmin = HR_lo, xmax = HR_hi), height = .2) + geom_vline(xintercept = 1, linetype = 2) +
+  facet_wrap(~ score, ncol = 1) + scale_x_log10() + scale_shape_manual(values = c(16, 18), guide = "none") +
+  labs(x = "Hazard ratio per SD (log scale)", y = NULL, title = "Independent validation of locked scores"),
+  file.path(od, "forest_validation.png"), 6, 5)
+end_step()
+```
+
+## Immune context in bulk tumours
+
+```{r}
+set.seed(SEED)
+
+suppressPackageStartupMessages({ library(GSVA); library(fgsea); library(MCPcounter); library(tidyestimate) })
+od <- out_dir("08_immune")
+fz <- readRDS("data/processed/frozen_model.rds"); pn <- readRDS("data/processed/panels.rds")
+hall <- get_msig("H")
+pre_h <- c("HALLMARK_G2M_CHECKPOINT", "HALLMARK_E2F_TARGETS", "HALLMARK_DNA_REPAIR", "HALLMARK_MYC_TARGETS_V1",
+           "HALLMARK_INTERFERON_GAMMA_RESPONSE", "HALLMARK_INTERFERON_ALPHA_RESPONSE",
+           "HALLMARK_TNFA_SIGNALING_VIA_NFKB", "HALLMARK_EPITHELIAL_MESENCHYMAL_TRANSITION")
+custom <- list(
+  ANTIGEN_PRESENTATION_MHCI = c("HLA-A", "HLA-B", "HLA-C", "B2M", "TAP1", "TAP2", "TAPBP", "NLRC5", "PSMB8", "PSMB9"),
+  CYTOTOXICITY = c("GZMA", "GZMB", "GZMH", "GZMK", "PRF1", "GNLY", "NKG7"))
+
+# immune-signature genes used for the circularity control
+# MCP-counter markers: evaluate the package's own default `genes` argument
+# MCP-counter normally reads its marker tables from GitHub each time it runs; local copies
+# of the same two files (data/reference/MCPcounter_*.txt) are read instead.
+mcp_table <- function(arg, file) {
+  check(file.exists(file), sprintf("%s missing - put the data folder next to this notebook (see data/README.md)", file))
+  ex <- formals(MCPcounter::MCPcounter.estimate)[[arg]]; ex[[2]] <- file   # same read.table() call, local file
+  eval(ex, envir = asNamespace("MCPcounter"))
+}
+mcp_probesets <- mcp_table("probesets", "data/reference/MCPcounter_probesets.txt")
+mcp_genes_tab <- mcp_table("genes", "data/reference/MCPcounter_genes.txt")
+mcp_genes <- tryCatch({ g <- mcp_genes_tab
+  as.character(g[[grep("HUGO", names(g))[1]]]) }, error = function(e) { say("MCP gene list: %s", conditionMessage(e)); character(0) })
+# ESTIMATE signatures: load every dataset shipped with tidyestimate and keep gene vectors of ~141
+est_genes <- tryCatch({ e <- new.env(); ds <- utils::data(package = "tidyestimate")$results[, "Item"]
+  for (d in ds) utils::data(list = d, package = "tidyestimate", envir = e)
+  vals <- unlist(lapply(mget(ls(e), envir = e), function(o) if (is.data.frame(o)) as.list(o) else list(o)), recursive = FALSE)
+  unique(unlist(Filter(function(v) is.character(v) && length(v) >= 100 && length(v) <= 300, vals))) },
+  error = function(e) { say("ESTIMATE gene list: %s", conditionMessage(e)); character(0) })
+immune_sig_genes <- unique(c(mcp_genes, est_genes, unlist(custom), hall$HALLMARK_INTERFERON_GAMMA_RESPONSE))
+say("immune-signature genes for circularity control: %d (MCP %d, ESTIMATE %d)", length(immune_sig_genes),
+    length(mcp_genes), length(est_genes))
+shared <- intersect(pn$panels$core_all, immune_sig_genes)
+fwrite(data.table(gene = shared), file.path(od, "core_genes_shared_with_immune_signatures.csv"))
+say("core panel genes shared with immune signatures: %d of %d", length(shared), length(pn$panels$core_all))
+
+run_gsva <- function(ex, sets) {
+  sets <- lapply(sets, intersect, rownames(ex)); sets <- sets[lengths(sets) >= 5]
+  tryCatch(gsva(gsvaParam(ex, sets), verbose = FALSE), error = function(e) gsva(ex, sets, method = "gsva", verbose = FALSE))
+}
+within_z <- function(m) { z <- t(scale(t(m))); z[!is.finite(z)] <- 0; z }
+
+affy <- c(GSE26712 = TRUE, GSE9891 = TRUE, GSE32062 = FALSE, GSE140082 = FALSE, TCGA_OV = FALSE)
+cohorts <- names(affy); rows <- list(); scores_all <- list(); gsea_all <- list()
+for (co in cohorts) {
+  hr(co)
+  d <- readRDS(file.path("data/processed", paste0(co, ".rds"))); ex <- d$expr
+  sets <- c(hall[pre_h], custom,
+            list(ECDNA_CORE = pn$panels$core_all, ECDNA_CORE_NO_IMMUNE_SIG = setdiff(pn$panels$core_all, immune_sig_genes),
+                 ECDNA_IMMUNO = pn$panels$core_immuno, ECDNA_NONIMMUNO = pn$panels$core_nonimmuno,
+                 ECDNA_STRICT = pn$panels$core_strict))
+  gs <- run_gsva(ex, sets)
+  risk <- score_locked(ex, fz)        # locked primary model (rsf or enet, see frozen_model.rds)
+  mcp <- MCPcounter.estimate(ex, featuresType = "HUGO_symbols", probesets = mcp_probesets, genes = mcp_genes_tab)
+  est_in <- tidyestimate::filter_common_genes(as.data.frame(ex), id = "hgnc_symbol", tidy = FALSE,
+                                              tell_missing = FALSE, find_alias = TRUE)
+  est <- as.data.frame(tidyestimate::estimate_score(est_in, is_affymetrix = affy[[co]]))
+  check(identical(as.character(est$sample), colnames(ex)) || all(est$sample == make.names(colnames(ex))),
+        "ESTIMATE sample order")
+  say("  MCP-counter populations: %s", paste(rownames(mcp), collapse = "; "))
+  row_or_na <- function(m, r) { if (r %in% rownames(m)) m[r, ] else { say("  missing row '%s'", r); rep(NA_real_, ncol(m)) } }
+  cyt <- if (all(c("GZMA", "PRF1") %in% rownames(ex)))
+    sqrt(pmax(2^ex["GZMA", ] - 1, 0) * pmax(2^ex["PRF1", ] - 1, 0)) else rep(NA_real_, ncol(ex))   # Rooney CYT, linear scale
+  S <- data.table(cohort = co, sample = colnames(ex), risk = risk, t(gs),
+                  CD8_T = row_or_na(mcp, "CD8 T cells"), NK = row_or_na(mcp, "NK cells"),
+                  CytLymph = row_or_na(mcp, "Cytotoxic lymphocytes"),
+                  Fibroblasts = row_or_na(mcp, "Fibroblasts"), CYT = log2(cyt + 1),
+                  ImmuneScore = est$immune, StromalScore = est$stromal, ESTIMATEScore = est$estimate,
+                  Purity = if (affy[[co]]) est$purity else NA_real_)
+  scores_all[[co]] <- S
+  # purity proxy usable on every platform: ESTIMATE score (higher = less pure)
+  outcomes <- c("CD8_T", "NK", "CytLymph", "CYT", "CYTOTOXICITY", "ANTIGEN_PRESENTATION_MHCI",
+                "HALLMARK_INTERFERON_GAMMA_RESPONSE", "Fibroblasts", "StromalScore", "ImmuneScore",
+                "HALLMARK_G2M_CHECKPOINT", "HALLMARK_E2F_TARGETS", "HALLMARK_DNA_REPAIR", "HALLMARK_MYC_TARGETS_V1",
+                "HALLMARK_EPITHELIAL_MESENCHYMAL_TRANSITION")
+  for (pred in c("risk", "ECDNA_CORE", "ECDNA_CORE_NO_IMMUNE_SIG", "ECDNA_IMMUNO", "ECDNA_NONIMMUNO")) {
+    if (!pred %in% names(S) || all(is.na(S[[pred]]))) next
+    for (o in intersect(outcomes, names(S))) {
+      x <- S[[pred]]; y <- S[[o]]
+      if (sum(is.finite(x) & is.finite(y)) < 20) next
+      ct <- suppressWarnings(cor.test(x, y, method = "spearman"))
+      # adjusted: rank-based partial association controlling purity proxy + proliferation
+      adj_terms <- if (o %in% c("HALLMARK_G2M_CHECKPOINT", "HALLMARK_E2F_TARGETS")) "ESTIMATEScore" else c("ESTIMATEScore", "HALLMARK_G2M_CHECKPOINT")
+      if (o %in% c("ImmuneScore", "StromalScore")) adj_terms <- "HALLMARK_G2M_CHECKPOINT"
+      Dm <- data.frame(y = rank(y), x = rank(x), sapply(S[, ..adj_terms], rank))
+      lmf <- summary(lm(y ~ ., Dm))$coefficients
+      rows[[length(rows) + 1]] <- data.table(cohort = co, predictor = pred, outcome = o, n = length(x),
+        rho = unname(ct$estimate), p = ct$p.value, adj_beta_rank = lmf["x", 1] * sd(Dm$x) / sd(Dm$y),
+        adj_p = lmf["x", 4], adjusted_for = paste(adj_terms, collapse = "+"))
+    }
+  }
+  # GSEA: rank genes by Spearman correlation with the primary programme score
+  if (!all(is.na(S$risk))) {
+    rk <- apply(ex, 1, function(g) cor(g, S$risk, method = "spearman")); rk <- rk[is.finite(rk)]
+    fg <- fgsea(hall, rk, minSize = 15, maxSize = 500, eps = 0); fg[, cohort := co]
+    gsea_all[[co]] <- fg[, -"leadingEdge"]
+  }
+}
+A <- rbindlist(rows); A[, fdr := p.adjust(p, "BH"), by = .(predictor)]
+fwrite(A, file.path(od, "programme_immune_associations.csv"))
+fwrite(rbindlist(scores_all, fill = TRUE), file.path(od, "per_patient_scores.csv"))
+G <- rbindlist(gsea_all); fwrite(G, file.path(od, "fgsea_hallmark_vs_risk.csv"))
+
+# ---- random-effects pooled rho (Fisher z) per predictor x outcome ----
+A <- A[is.finite(rho)]
+P <- A[, { z <- atanh(rho); v <- 1 / (n - 3); w <- 1 / v; fe <- sum(w * z) / sum(w); Q <- sum(w * (z - fe)^2); k <- .N
+  t2 <- if (k > 1) max(0, (Q - (k - 1)) / (sum(w) - sum(w^2) / sum(w))) else 0; ws <- 1 / (v + t2)
+  re <- sum(ws * z) / sum(ws); se <- sqrt(1 / sum(ws))
+  .(k = k, pooled_rho = tanh(re), lo = tanh(re - 1.96 * se), hi = tanh(re + 1.96 * se),
+    I2 = if (isTRUE(Q > 0) && k > 1) max(0, (Q - (k - 1)) / Q) else 0,
+    same_sign = sum(sign(rho) == sign(re)), adj_same_sign_p05 = sum(adj_p < .05 & sign(adj_beta_rank) == sign(re), na.rm = TRUE)) },
+  by = .(predictor, outcome)]
+print(P[predictor %in% c("risk", "ECDNA_CORE")]); fwrite(P, file.path(od, "pooled_associations.csv"))
+
+hm <- A[predictor %in% c("risk", "ECDNA_CORE", "ECDNA_CORE_NO_IMMUNE_SIG", "ECDNA_IMMUNO", "ECDNA_NONIMMUNO")]
+save_plot(ggplot(hm, aes(cohort, outcome, fill = rho)) + geom_tile() +
+  geom_text(aes(label = ifelse(fdr < .05, "*", "")), size = 4) + facet_wrap(~ predictor, nrow = 1) +
+  scale_fill_gradient2(low = "#2874a6", high = "#c0392b", limits = c(-1, 1)) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  labs(x = NULL, y = NULL, title = "Spearman correlation of programme scores with immune/pathway features",
+       subtitle = "* BH-FDR < 0.05 within predictor"), file.path(od, "association_heatmap.png"), 14, 5.5)
+if (nrow(G)) {
+  Gs <- G[pathway %in% c(pre_h)]
+  save_plot(ggplot(Gs, aes(cohort, sub("HALLMARK_", "", pathway), fill = NES)) + geom_tile() +
+    geom_text(aes(label = ifelse(padj < .05, "*", "")), size = 4) +
+    scale_fill_gradient2(low = "#2874a6", high = "#c0392b") + labs(x = NULL, y = NULL,
+    title = "Hallmark GSEA: genes ranked by correlation with locked risk score"),
+    file.path(od, "gsea_vs_risk_heatmap.png"), 7, 4)
+}
+end_step()
+```
+
+## Copy number
+
+```{r}
+set.seed(SEED)
+
+suppressPackageStartupMessages({ library(survival) })
+od <- out_dir("09_cnv")
+d  <- readRDS("data/processed/TCGA_OV.rds"); cv <- readRDS("data/processed/TCGA_OV_cnv.rds")
+pn <- readRDS("data/processed/panels.rds"); fz <- readRDS("data/processed/frozen_model.rds")
+pts <- intersect(colnames(d$expr), colnames(cv$cn))
+genes <- intersect(rownames(d$expr), rownames(cv$cn))
+E <- d$expr[genes, pts]; C <- cv$cn[genes, pts]
+say("matched patients %d, genes %d (CN workflow %s)", length(pts), length(genes), cv$workflow)
+check(length(pts) >= 100, "too few patients with both RNA and CN")
+
+ploidy <- apply(C, 2, median, na.rm = TRUE)
+amp <- sweep(C, 2, 2 * ploidy, ">=")
+del <- sweep(C, 2, 0.5 * ploidy, "<=")
+burden <- colMeans(amp | del, na.rm = TRUE)          # fraction of genes altered
+
+# ---- 1. dosage coupling ----
+expressed <- rowMeans(E) > 1                          # log2(TPM+1) > 1
+rho <- sapply(genes, function(g) suppressWarnings(cor(E[g, ], C[g, ], method = "spearman", use = "pairwise")))
+dt <- data.table(gene = genes, rho = rho, mean_expr = rowMeans(E), expressed = expressed,
+                 amp_freq = rowMeans(amp, na.rm = TRUE), del_freq = rowMeans(del, na.rm = TRUE),
+                 in_core = genes %in% pn$panels$core_all, in_strict = genes %in% pn$panels$core_strict,
+                 in_model = genes %in% (if (fz$primary == "enet") names(fz$enet$beta) else fz$rsf$genes))
+fwrite(dt, file.path(od, "gene_dosage_coupling.csv"))
+# expression-matched background: sample non-panel genes from the same expression decile
+dt[, decile := cut(mean_expr, unique(quantile(mean_expr, 0:10 / 10)), include.lowest = TRUE)]
+cg <- dt[in_core & expressed & is.finite(rho)]
+bg <- dt[!in_core & expressed & is.finite(rho)]
+core_g <- cg$gene
+need_n <- cg[, .N, by = decile]
+pool <- split(bg$rho, bg$decile)
+set.seed(SEED)
+null_med <- replicate(1000, median(unlist(lapply(seq_len(nrow(need_n)), function(i)
+  sample(pool[[as.character(need_n$decile[i])]], need_n$N[i], replace = TRUE)))))
+obs <- median(dt[gene %in% core_g, rho])
+emp <- (1 + sum(null_med >= obs)) / 1001
+say("median expression~CN rho: core panel %.3f vs expression-matched background %.3f (empirical p %.3f)",
+    obs, median(null_med), emp)
+fwrite(data.table(core_median_rho = obs, null_median = median(null_med), null_q975 = quantile(null_med, .975),
+                  empirical_p = emp, n_core = length(core_g)), file.path(od, "dosage_coupling_test.csv"))
+save_plot(ggplot(dt[expressed & is.finite(rho)], aes(rho, colour = in_core)) + geom_density() +
+  scale_colour_manual(values = c(`FALSE` = "grey50", `TRUE` = "#c0392b"), labels = c("other genes", "core ecDNA panel")) +
+  labs(x = "Spearman rho (expression vs gene copy number)", colour = NULL,
+       title = "TCGA-OV dosage coupling", subtitle = sprintf("median: panel %.2f, matched background %.2f; p = %.3f", obs, median(null_med), emp)),
+  file.path(od, "dosage_coupling_density.png"), 6, 4)
+
+# ---- 2. amplification frequency of panel genes & known HGSOC amplicons ----
+known <- c("MYC", "CCNE1", "KRAS", "ERBB2", "AKT2", "MECOM", "PIK3CA", "MDM2", "CDK4", "EGFR", "MTDH")
+top <- dt[in_core == TRUE][order(-amp_freq)][1:30]
+top <- rbind(top, dt[gene %in% known & !gene %in% top$gene])
+fwrite(top, file.path(od, "panel_amplification_top.csv"))
+save_plot(ggplot(top, aes(amp_freq, reorder(gene, amp_freq), colour = rho)) + geom_point(size = 2.5) +
+  scale_colour_gradient2(low = "#2874a6", high = "#c0392b") +
+  labs(x = "Fraction of patients with high-level gain (CN >= 2x sample median)", y = NULL, colour = "rho expr~CN",
+       title = "Most frequently amplified panel genes + known HGSOC amplicons"),
+  file.path(od, "amplification_frequency.png"), 6.5, 7)
+
+# ---- 3. is the risk score a copy-number-burden proxy? ----
+sc <- score_locked(d$expr[, pts], fz)     # locked primary model
+cl <- d$clin[pts, ]
+D <- data.table(sample = pts, score = as.numeric(scale(sc)), burden = as.numeric(scale(burden)),
+                os_month = cl$os_month, os_event = cl$os_event, ok = cl$survival_usable)
+fwrite(D, file.path(od, "score_vs_cn_burden.csv"))
+ct <- cor.test(D$score, D$burden, method = "spearman")
+say("rho(risk score, CN burden) = %.3f (p %.3g)", ct$estimate, ct$p.value)
+if (all(is.finite(D$score))) {
+  m <- coxph(Surv(os_month, os_event) ~ score + burden, D[ok == TRUE])
+  fwrite(as.data.table(summary(m)$conf.int, keep.rownames = "term"), file.path(od, "cox_score_plus_burden.csv"))
+}
+save_plot(ggplot(D, aes(burden, score)) + geom_point(alpha = .5) + geom_smooth(method = "lm", se = TRUE) +
+  labs(x = "Copy-number burden (z)", y = "Locked risk score (z)",
+       title = sprintf("TCGA-OV: rho = %.2f, p = %.2g", ct$estimate, ct$p.value)),
+  file.path(od, "score_vs_burden.png"), 5, 4)
+end_step()
+```
+
+# Single-cell analysis
+
+```{r}
+set.seed(SEED)
+
+suppressPackageStartupMessages({ library(harmony); library(scDblFinder); library(SingleCellExperiment) })
+od <- out_dir("10_atlas"); raw_dir <- "data/raw/GSE184880"; dir.create(raw_dir, FALSE, TRUE)
+
+tarf <- file.path(raw_dir, "GSE184880_RAW.tar")
+check(file.exists(tarf), sprintf("%s missing - put the data folder next to this notebook (see data/README.md)", tarf))
+if (!length(list.files(raw_dir, "mtx"))) untar(tarf, exdir = raw_dir)
+files <- list.files(raw_dir, full.names = TRUE)
+writeLines(basename(files), file.path(od, "raw_file_listing.txt"))
+gsm <- unique(sub("^(GSM[0-9]+)_.*", "\\1", basename(files[grepl("^GSM", basename(files))])))
+check(length(gsm) == 12, sprintf("expected 12 GSM samples, found %d", length(gsm)))
+
+# sample sheet from the GEO series record (titles verified on GEO)
+sheet <- data.table(gsm = sprintf("GSM55992%02d", 20:31),
+                    title = c(paste0("Normal ovarian tissue", 1:5), paste0("Cancer_HGSOC", 1:7)))
+sheet[, `:=`(condition = ifelse(grepl("Cancer", title), "HGSOC", "Normal_ovary"),
+             sample = ifelse(grepl("Cancer", title), sub("Cancer_", "", title), sub("Normal ovarian tissue", "Normal", title)),
+             dataset = "GSE184880", treatment = "untreated", site = "ovary (as described by GEO; not further specified)")]
+sheet[, patient := sample]                       # one sample per donor in this series
+check(setequal(sheet$gsm, gsm), "GSM ids in tar do not match the sample sheet")
+
+# ---- per sample: load -> QC metrics -> sample-informed thresholds -> doublets ----
+# Done BEFORE combining so removed cells never enter the combined matrix (8 GB RAM).
+mats <- list(); qcl <- list(); dbl <- list()
+for (i in seq_len(nrow(sheet))) {
+  f <- files[startsWith(basename(files), sheet$gsm[i])]
+  mtx <- f[grepl("matrix.mtx", f)]; bc <- f[grepl("barcodes", f)]; ft <- f[grepl("features|genes", f)]
+  check(length(mtx) == 1 && length(bc) == 1 && length(ft) == 1, paste("ambiguous files for", sheet$gsm[i]))
+  m <- ReadMtx(mtx = mtx, cells = bc, features = ft, feature.column = 2)
+  m <- m[, Matrix::colSums(m > 0) >= 1, drop = FALSE]
+  colnames(m) <- paste(sheet$sample[i], colnames(m), sep = "_")
+  if (i == 1) genes0 <- rownames(m) else check(identical(rownames(m), genes0), "gene order differs between samples")
+  md <- data.frame(row.names = colnames(m), sample = sheet$sample[i], nCount_RNA = Matrix::colSums(m),
+                   nFeature_RNA = Matrix::colSums(m > 0),
+                   percent.mt = 100 * Matrix::colSums(m[grepl("^MT-", rownames(m)), , drop = FALSE]) / pmax(Matrix::colSums(m), 1))
+  q <- qc_flags(md); qcl[[i]] <- q
+  m <- m[, q[pass == TRUE, cell], drop = FALSE]
+  sce <- scDblFinder(SingleCellExperiment(list(counts = m)), BPPARAM = BiocParallel::SerialParam())
+  d <- data.table(cell = colnames(m), doublet = sce$scDblFinder.class, doublet_score = sce$scDblFinder.score)
+  dbl[[i]] <- d; rm(sce)
+  mats[[i]] <- m[, d$doublet == "singlet", drop = FALSE]
+  say("%s (%s): %d raw, %d pass QC, %d doublets, %d kept", sheet$sample[i], sheet$gsm[i],
+      nrow(q), sum(q$pass), sum(d$doublet == "doublet"), ncol(mats[[i]]))
+  rm(m); gc(FALSE)
+}
+qc <- rbindlist(qcl); dbl <- rbindlist(dbl)
+fwrite(unique(qc[, .(sample, lo_count = 10^lo_count, hi_count = 10^hi_count, lo_feat = 10^lo_feat, hi_mt)]),
+       file.path(od, "qc_thresholds_per_sample.csv"))
+pq <- ggplot(qc, aes(sample, nFeature_RNA, fill = pass)) + geom_violin(scale = "width") + scale_y_log10() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) + labs(title = "Genes per cell (pre-QC)")
+pm <- ggplot(qc, aes(sample, percent.mt)) + geom_violin(scale = "width", fill = "grey80") +
+  geom_point(data = unique(qc[, .(sample, hi_mt)]), aes(y = hi_mt), colour = "red", shape = 95, size = 8) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) + labs(title = "% mitochondrial (red = sample threshold)")
+save_plot(patchwork::wrap_plots(pq, pm, ncol = 1), file.path(od, "qc_violins.png"), 9, 7)
+
+M <- do.call(cbind, mats); rm(mats); gc()
+keep_genes <- Matrix::rowSums(M > 0) >= 3
+say("combined: %d cells; genes detected in >=3 cells: %d of %d", ncol(M), sum(keep_genes), nrow(M))
+M <- M[keep_genes, ]; gc()
+meta <- data.frame(row.names = colnames(M), sample = sub("_.*", "", colnames(M)))
+meta <- cbind(meta, as.data.frame(sheet[match(meta$sample, sheet$sample), .(gsm, patient, condition, dataset, treatment, site)]))
+rownames(meta) <- colnames(M)
+so <- CreateSeuratObject(M, meta.data = meta); rm(M); gc()
+so[["percent.mt"]] <- PercentageFeatureSet(so, pattern = "^MT-")
+so$doublet_score <- dbl$doublet_score[match(colnames(so), dbl$cell)]
+qc_tab <- qc[, .(cells_raw = .N, fail_count = sum(fail_count), fail_features = sum(fail_feat),
+                 fail_mt = sum(fail_mt), pass_qc = sum(pass)), by = .(sample)]
+qc_tab <- merge(qc_tab, dbl[, .(doublets = sum(doublet == "doublet")), by = .(sample = sub("_.*", "", cell))], by = "sample")
+qc_tab <- merge(qc_tab, as.data.table(so@meta.data)[, .(retained = .N, median_genes = median(nFeature_RNA),
+                                                         median_umi = median(nCount_RNA)), by = sample], by = "sample")
+print(qc_tab); fwrite(qc_tab, file.path(od, "qc_cells_retained.csv"))
+
+# ---- normalise, HVG, PCA, Harmony ----
+so <- NormalizeData(so, verbose = FALSE)
+so <- FindVariableFeatures(so, nfeatures = 2000, verbose = FALSE)
+so <- ScaleData(so, verbose = FALSE)
+so <- RunPCA(so, npcs = SC_NPCS, verbose = FALSE)
+so <- RunUMAP(so, dims = 1:SC_NPCS, reduction = "pca", reduction.name = "umap_unintegrated", verbose = FALSE)
+so <- RunHarmony(so, group.by.vars = "sample", reduction = "pca", reduction.save = "harmony", verbose = FALSE)
+so <- FindNeighbors(so, reduction = "harmony", dims = 1:SC_NPCS, verbose = FALSE)
+so <- FindClusters(so, resolution = SC_RES, verbose = FALSE)
+so <- RunUMAP(so, reduction = "harmony", dims = 1:SC_NPCS, verbose = FALSE)
+so[["RNA"]]$scale.data <- NULL; gc()                # free memory; counts + data are kept
+
+# integration check: per-cluster sample mixing (normalised entropy) before vs after is shown visually
+p1 <- DimPlot(so, reduction = "umap_unintegrated", group.by = "sample", raster = TRUE) + ggtitle("PCA (no integration)")
+p2 <- DimPlot(so, reduction = "umap", group.by = "sample", raster = TRUE) + ggtitle("Harmony")
+save_plot(patchwork::wrap_plots(p1, p2), file.path(od, "integration_check_umap.png"), 13, 5.5)
+mix <- as.data.table(so@meta.data)[, .N, by = .(seurat_clusters, sample)][, p := N / sum(N), by = seurat_clusters]
+ent <- mix[, .(n_cells = sum(N), n_samples = .N, norm_entropy = -sum(p * log(p)) / log(12),
+               top_sample = sample[which.max(p)], top_frac = max(p)), by = seurat_clusters][order(seurat_clusters)]
+fwrite(ent, file.path(od, "cluster_sample_mixing.csv"))
+
+# ---- annotation (absolute-expression rule, see single-cell helpers) + figures ----
+so <- annotate_atlas(so, od)
+plot_atlas(so, od, "GSE184880 atlas")
+
+saveRDS(so, "data/processed/sc_GSE184880.rds")
+say("Atlas saved: %d cells, %d clusters", ncol(so), length(unique(so$seurat_clusters)))
+end_step()
+```
+
+## Identify cancer cells from inferred copy number
+
+```{r}
+set.seed(SEED)
+
+od <- out_dir("11_infercnv")
+so <- readRDS("data/processed/sc_GSE184880.rds")
+# atlases saved with annotation v1 are re-annotated here (no need to redo QC/integration)
+if (is.null(so@misc$annot_version) || so@misc$annot_version < ANNOT_VERSION) {
+  say("re-annotating atlas with annotation v%d", ANNOT_VERSION)
+  so <- annotate_atlas(so, out_dir("10_atlas")); plot_atlas(so, out_dir("10_atlas"), "GSE184880 atlas")
+  print(table(so$cell_subtype, so$condition))
+  saveRDS(so, "data/processed/sc_GSE184880.rds")
+}
+
+gof <- "data/reference/hg38_gencode_v27.txt"
+check(file.exists(gof), sprintf("%s missing - put the data folder next to this notebook (see data/README.md)", gof))
+go <- fread(gof, header = FALSE, fill = TRUE, select = 1:4, col.names = c("gene", "chr", "start", "end"))   # some lines carry a trailing tab
+go <- go[chr %in% paste0("chr", 1:22) & !duplicated(gene)]
+go[, chrn := as.integer(sub("chr", "", chr))]; setorder(go, chrn, start)
+
+md <- as.data.table(so@meta.data, keep.rownames = "cell")
+epi <- md[cell_type == "Epithelial", cell]
+ref_all <- md[cell_type %in% c("T_cell", "NK", "Myeloid", "Endothelial"), cell]
+set.seed(SEED); ref <- if (length(ref_all) > INFERCNV_MAX_REF) sample(ref_all, INFERCNV_MAX_REF) else ref_all
+say("epithelial cells %d (tumour %d, normal %d); reference cells used %d", length(epi),
+    md[cell %in% epi & condition == "HGSOC", .N], md[cell %in% epi & condition != "HGSOC", .N], length(ref))
+fwrite(md[cell %in% epi, .N, by = .(sample, condition)], file.path(od, "epithelial_cells_per_sample.csv"))
+
+counts <- LayerData(so, "counts")
+genes <- go$gene[go$gene %in% rownames(counts)]
+keep_g <- genes[Matrix::rowMeans(counts[genes, ref]) >= 0.1 | Matrix::rowMeans(counts[genes, epi]) >= 0.1]
+go2 <- go[gene %in% keep_g]
+say("genes used for CNV inference: %d", nrow(go2))
+check(nrow(go2) >= 5000, "too few genes mapped to chromosome positions - check the gene order file")
+
+logcpm <- function(cells) { m <- counts[go2$gene, cells, drop = FALSE]
+  m <- t(t(m) / pmax(Matrix::colSums(counts[, cells, drop = FALSE]), 1)) * 1e4; log2(as.matrix(m) + 1) }
+ref_mu <- rowMeans(logcpm(ref))
+smooth_chr <- function(x, w = 101) {            # moving average with shrinking windows at the ends
+  n <- length(x); h <- (w - 1) %/% 2; cs <- c(0, cumsum(x))
+  lo <- pmax(1, seq_len(n) - h); hi <- pmin(n, seq_len(n) + h); (cs[hi + 1] - cs[lo]) / (hi - lo + 1) }
+chr_idx <- split(seq_len(nrow(go2)), go2$chrn)
+profile <- function(cells) {
+  x <- logcpm(cells) - ref_mu; x[x > 3] <- 3; x[x < -3] <- -3
+  for (ix in chr_idx) x[ix, ] <- apply(x[ix, , drop = FALSE], 2, smooth_chr)
+  sweep(x, 2, apply(x, 2, median))
+}
+ref_prof_mu <- rowMeans(profile(ref))
+chunked <- function(cells, f, size = 1500) unlist(unname(lapply(split(cells, ceiling(seq_along(cells) / size)), f)))
+score_fun <- function(cells) { p <- profile(cells) - ref_prof_mu; setNames(colMeans(p^2), cells) }
+
+all_cells <- c(epi, ref)
+cnv_score <- chunked(all_cells, score_fun)
+check(all(c(epi, ref) %in% names(cnv_score)), "CNV score names do not match cell names")
+thr99 <- quantile(cnv_score[ref], .99); thr95 <- quantile(cnv_score[ref], .95)
+
+# sample consensus from the top-quartile scoring epithelial cells of each tumour sample
+cons <- list()
+for (s in md[condition == "HGSOC", unique(sample)]) {
+  cs <- intersect(epi, md[sample == s, cell]); if (length(cs) < 20) next
+  top <- cs[cnv_score[cs] >= quantile(cnv_score[cs], .75)]
+  cons[[s]] <- rowMeans(profile(top) - ref_prof_mu)
+}
+cor_fun <- function(cells) { p <- profile(cells) - ref_prof_mu; smp <- md$sample[match(cells, md$cell)]
+  setNames(sapply(seq_along(cells), function(i) if (!is.null(cons[[smp[i]]])) cor(p[, i], cons[[smp[i]]]) else NA), cells) }
+cnv_cor <- chunked(epi, cor_fun)
+
+res <- data.table(cell = epi, cnv_score = cnv_score[epi], cnv_cor = cnv_cor[epi])
+res <- merge(res, md[, .(cell, sample, condition)], by = "cell")
+res[, call := fifelse(condition == "HGSOC" & cnv_score > thr99 & !is.na(cnv_cor) & cnv_cor > 0.4, "malignant",
+              fifelse(cnv_score < thr95, "non-malignant", "unresolved"))]
+fwrite(res, file.path(od, "epithelial_cnv_calls.csv"))
+summ <- res[, .N, by = .(sample, condition, call)][, frac := N / sum(N), by = sample]
+print(dcast(summ, sample + condition ~ call, value.var = "N", fill = 0)); fwrite(summ, file.path(od, "cnv_call_summary.csv"))
+fwrite(data.table(ref_q95 = thr95, ref_q99 = thr99, n_ref = length(ref)), file.path(od, "cnv_thresholds.csv"))
+save_plot(ggplot(rbind(res[, .(group = paste(condition, "epithelial"), cnv_score)],
+                       data.table(group = "reference (immune/endothelial)", cnv_score = cnv_score[ref])),
+                 aes(group, cnv_score)) + geom_violin(scale = "width", fill = "grey85") +
+  geom_hline(yintercept = c(thr95, thr99), linetype = c(3, 2), colour = "red") + scale_y_log10() +
+  labs(x = NULL, y = "CNV score (mean squared, log scale)", title = "Inferred CNV signal",
+       subtitle = "dotted/dashed = reference 95th/99th percentile"), file.path(od, "cnv_score_violin.png"), 7, 4.5)
+save_plot(ggplot(res[condition == "HGSOC"], aes(cnv_score, cnv_cor, colour = call)) + geom_point(size = .4, alpha = .5) +
+  facet_wrap(~ sample) + scale_x_log10() + geom_vline(xintercept = thr99, linetype = 2) + geom_hline(yintercept = .4, linetype = 2) +
+  labs(title = "Malignancy calls: CNV score vs correlation to sample consensus"), file.path(od, "cnv_calls_scatter.png"), 9, 7)
+
+# heatmap of binned profiles on a subsample
+set.seed(SEED)
+hs <- c(res[, .SD[sample(.N, min(.N, 150))], by = sample]$cell, sample(ref, min(300, length(ref))))
+P <- profile(hs) - ref_prof_mu
+bins <- paste(go2$chrn, ave(seq_len(nrow(go2)), go2$chrn, FUN = function(i) ceiling(seq_along(i) / 25)), sep = "_")
+Pb <- t(apply(P, 2, function(v) tapply(v, factor(bins, unique(bins)), mean)))
+Pb[Pb > .5] <- .5; Pb[Pb < -.5] <- -.5
+rann <- data.frame(group = ifelse(hs %in% ref, "reference", md$sample[match(hs, md$cell)]), row.names = hs)
+ord <- order(rann$group)
+cann <- data.frame(chr = factor(sub("_.*", "", colnames(Pb)), 1:22), row.names = colnames(Pb))
+# pheatmap writes the file itself (3200 x 2400 px at 300 dpi), so the plot is saved when knitting too
+pheatmap::pheatmap(Pb[ord, ], cluster_rows = FALSE, cluster_cols = FALSE, show_rownames = FALSE, show_colnames = FALSE,
+  annotation_row = rann[ord, , drop = FALSE], annotation_col = cann, color = colorRampPalette(c("#2874a6", "white", "#c0392b"))(51),
+  main = "Inferred CNV (in-house inferCNV algorithm), epithelial cells by sample vs reference", annotation_legend = FALSE,
+  filename = file.path(od, "cnv_heatmap.png"), width = 32 / 3, height = 8)
+
+# ---- A. official inferCNV on the capped subsample, and concordance with B ----
+offc <- tryCatch({
+  suppressPackageStartupMessages(library(infercnv))
+  set.seed(SEED)
+  obs <- res[, .SD[sample(.N, min(.N, INFERCNV_MAX_OBS_PER_SAMPLE))], by = sample]$cell
+  ann_df <- data.frame(group = c(md$sample[match(obs, md$cell)], rep("reference", length(ref))), row.names = c(obs, ref))
+  gof2 <- as.data.frame(go[, .(chr, start, end)]); rownames(gof2) <- go$gene
+  io <- CreateInfercnvObject(raw_counts_matrix = counts[go2$gene, c(obs, ref)], annotations_file = ann_df,
+                             gene_order_file = gof2[go2$gene, ], ref_group_names = "reference", delim = "\t")
+  io <- infercnv::run(io, cutoff = 0.1, out_dir = file.path(od, "infercnv_official"), cluster_by_groups = TRUE,
+                      denoise = TRUE, HMM = FALSE, num_threads = 2, no_prelim_plot = TRUE, output_format = "png")
+  osc <- colMeans((io@expr.data[, obs] - 1)^2)
+  cc <- cor.test(osc, cnv_score[obs], method = "spearman")
+  say("official vs in-house CNV score: Spearman %.3f (n=%d)", cc$estimate, length(obs))
+  data.table(n = length(obs), spearman = unname(cc$estimate), p = cc$p.value)
+}, error = function(e) { say("official inferCNV not run: %s", conditionMessage(e)); data.table(n = 0, spearman = NA, p = NA, note = conditionMessage(e)) })
+fwrite(offc, file.path(od, "official_vs_inhouse_concordance.csv"))
+
+cs <- setNames(rep(NA_real_, ncol(so)), colnames(so)); cs[res$cell] <- res$cnv_score
+cc <- setNames(rep(NA_character_, ncol(so)), colnames(so)); cc[res$cell] <- res$call
+st <- setNames(as.character(so$cell_subtype), colnames(so)); st[res$cell] <- paste0("Epithelial_", res$call)
+so <- AddMetaData(so, data.frame(cnv_score = cs, cnv_call = cc, cell_state = st, row.names = colnames(so)))
+saveRDS(so, "data/processed/sc_GSE184880.rds")
+say("Saved malignancy calls into the atlas.")
+end_step()
+```
+
+## Where the panel is expressed
+
+```{r}
+set.seed(SEED)
+
+od <- out_dir("12_programmes")
+so <- readRDS("data/processed/sc_GSE184880.rds")
+check("cell_state" %in% names(so@meta.data), "run 11 first (malignancy calls)")
+sigs <- build_signatures()
+fwrite(data.table(signature = names(sigs), n_genes = lengths(sigs),
+                  n_in_data = sapply(sigs, function(g) sum(sub("[+-]$", "", g) %in% rownames(so)))),
+       file.path(od, "signature_sizes.csv"))
+so <- score_programmes(so, sigs)
+long <- localise(so, od, "GSE184880")
+
+sc <- grep("_UCell$", names(so@meta.data), value = TRUE)
+fp <- FeaturePlot(so, features = intersect(c("ECDNA_CORE_UCell", "ECDNA_IMMUNO_UCell", "ECDNA_NONIMMUNO_UCell", "MODEL_SIGNED_UCell"), sc),
+                  ncol = 2, raster = FALSE, order = TRUE) & scale_colour_viridis_c()
+save_plot(fp, file.path(od, "umap_programme_scores.png"), 11, 9)
+save_plot(DimPlot(so, group.by = "cell_state", label = TRUE, repel = TRUE, raster = TRUE, label.size = 3) + NoLegend(),
+          file.path(od, "umap_cell_state.png"), 8, 7)
+
+pn <- readRDS("data/processed/panels.rds"); fz <- readRDS("data/processed/frozen_model.rds")
+o1 <- gene_origin(so, pn$panels$core_all, od, "core_panel")
+tab <- o1$dominant[, .N, by = dominant][order(-N)]; print(tab)
+fwrite(tab, file.path(od, "core_panel_genes_by_dominant_compartment.csv"))
+mb <- model_gene_signs(fz)
+if (length(mb)) {
+  o2 <- gene_origin(so, names(mb), od, "model_genes")
+  mg <- merge(o2$dominant, data.table(gene = names(mb), beta = mb), by = "gene")
+  fwrite(mg, file.path(od, "model_genes_origin.csv"))
+  save_plot(ggplot(mg, aes(beta, reorder(gene, beta), fill = dominant)) + geom_col() +
+    labs(x = if (fz$primary == "enet") "Locked Cox coefficient" else "Univariate log-HR in GSE32062 (top-20 RSF importance genes)", y = NULL, fill = "Highest-expressing\ncompartment",
+         title = "Locked model genes coloured by cellular source (GSE184880 tumours)"),
+    file.path(od, "model_genes_origin.png"), 7, max(3, .16 * nrow(mg) + 1))
+}
+save_plot(ggplot(o1$share, aes(sample, share, fill = compartment)) + geom_col() +
+  labs(y = "Share of core-panel UMIs", x = NULL, title = "Which cells contribute the panel's bulk signal?"),
+  file.path(od, "panel_umi_share.png"), 7, 4.5)
+
+# malignant vs normal-ovary epithelium (patient-level means; exploratory, small n)
+ep <- long[signature %in% c("ECDNA_CORE", "ECDNA_NONIMMUNO", "ECDNA_IMMUNO") &
+             (compartment == "Malignant" | (condition == "Normal_ovary" & compartment == "Epithelial_other"))]
+ep <- ep[, .(score = mean(score), n = .N), by = .(sample, condition, compartment, signature)][n >= 20]
+wt <- ep[, if (length(unique(condition)) == 2) .(p_wilcoxon = wilcox.test(score ~ condition)$p.value,
+         median_tumour = median(score[condition == "HGSOC"]), median_normal = median(score[condition == "Normal_ovary"]),
+         n_tumour = sum(condition == "HGSOC"), n_normal = sum(condition == "Normal_ovary")), by = signature]
+print(wt); fwrite(wt, file.path(od, "malignant_vs_normal_epithelium.csv"))
+fwrite(as.data.table(so@meta.data, keep.rownames = "cell")[, c("cell", "sample", "condition", "cell_state", sc), with = FALSE],
+       file.path(od, "per_cell_scores.csv.gz"))
+saveRDS(so, "data/processed/sc_GSE184880.rds")
+end_step()
+```
+
+## Chemotherapy atlas (GSE165897)
+
+```{r}
+set.seed(SEED)
+
+suppressPackageStartupMessages({ library(harmony) })
+od <- out_dir("13_gse165897"); rd <- "data/raw/GSE165897"; dir.create(rd, FALSE, TRUE)
+for (f in c("GSE165897_UMIcounts_HGSOC.tsv.gz", "GSE165897_cellInfo_HGSOC.tsv.gz"))
+  check(file.exists(file.path(rd, f)), sprintf("%s missing - put the data folder next to this notebook (see data/README.md)", file.path(rd, f)))
+
+ci <- fread(file.path(rd, "GSE165897_cellInfo_HGSOC.tsv.gz"))
+writeLines(c(names(ci), "", capture.output(print(head(ci, 5)))), file.path(od, "cellInfo_columns.txt"))
+for (v in names(ci)) if (uniqueN(ci[[v]]) < 60) fwrite(ci[, .N, by = v], file.path(od, paste0("cellInfo_values_", make.names(v), ".csv")))
+
+cnt_rds <- file.path(rd, "counts_sparse.rds")
+if (!file.exists(cnt_rds)) saveRDS(read_dense_tsv_sparse(file.path(rd, "GSE165897_UMIcounts_HGSOC.tsv.gz")), cnt_rds)
+M <- readRDS(cnt_rds)
+say("count matrix: %d genes x %d cells; integer-valued: %s", nrow(M), ncol(M), all(M@x == round(M@x)))
+check(all(M@x == round(M@x)), "matrix is not integer UMI counts - inspect before continuing")
+check(!is.null(SC165_MALIGNANT_LABELS), paste("set SC165_MALIGNANT_LABELS in the Analysis decisions section after reading",
+      "results/13_gse165897/cellInfo_values_*.csv"))
+
+# ---- match cell info to matrix columns (explicit, no silent guessing) ----
+idcol <- names(ci)[sapply(ci, function(x) mean(as.character(x) %in% colnames(M)) > .95)]
+check(length(idcol) >= 1, "no cellInfo column matches the matrix barcodes - see cellInfo_columns.txt")
+ci <- ci[match(colnames(M), ci[[idcol[1]]])]
+check(!anyNA(ci[[idcol[1]]]), "some matrix cells lack cell info")
+find_col <- function(pattern) { h <- grep(pattern, names(ci), ignore.case = TRUE, value = TRUE); if (length(h)) h[1] else NA }
+col_sample <- find_col("^sample$|sample_name|sample")
+col_type   <- find_col("cell_type|celltype|cell.type")
+col_sub    <- find_col("subtype|cell_subtype")
+say("cellInfo columns used: id=%s sample=%s type=%s subtype=%s", idcol[1], col_sample, col_type, col_sub)
+check(!is.na(col_sample) && !is.na(col_type), "could not identify sample / cell type columns - see cellInfo_columns.txt")
+log_decision("13", "GSE165897 cellInfo mapping", sprintf("id=%s sample=%s type=%s subtype=%s", idcol[1], col_sample, col_type, col_sub))
+
+# sample -> patient / phase / site from the GEO titles (patient_phase_site)
+smp <- as.character(ci[[col_sample]])
+pt  <- sub("_.*", "", smp)
+phase <- ifelse(grepl("primary|treatment-naive|_t0", smp, ignore.case = TRUE), "pre_NACT",
+          ifelse(grepl("interval|post|_t1", smp, ignore.case = TRUE), "post_NACT", NA))
+check(!anyNA(phase), sprintf("cannot map phase for samples: %s", paste(unique(smp[is.na(phase)]), collapse = ",")))
+geo_titles <- c("EOC1005_primary_Peritoneum", "EOC1005_interval_Tumor", "EOC136_primary_Mesentery", "EOC136_interval_Omentum",
+  "EOC153_primary_Omentum", "EOC153_interval_Omentum", "EOC227_primary_Omentum", "EOC227_interval_Omentum",
+  "EOC349_primary_Peritoneum", "EOC349_interval_Omentum", "EOC372_primary_Peritoneum", "EOC372_interval_Peritoneum",
+  "EOC3_primary_Peritoneum", "EOC3_interval_Omentum", "EOC443_primary_Omentum", "EOC443_interval_Omentum",
+  "EOC540_primary_Omentum", "EOC540_interval_Omentum", "EOC733_primary_Peritoneum", "EOC733_interval_Omentum",
+  "EOC87_primary_Peritoneum", "EOC87_interval_Omentum")
+gt <- data.table(title = geo_titles, patient = sub("_.*", "", geo_titles),
+                 phase = ifelse(grepl("_primary_", geo_titles), "pre_NACT", "post_NACT"), site = sub(".*_", "", geo_titles))
+gt[, same_site_pair := uniqueN(site) == 1, by = patient]
+fwrite(gt, file.path(od, "sample_sheet_from_GEO.csv"))
+
+so <- CreateSeuratObject(M, meta.data = data.frame(row.names = colnames(M),
+        sample = paste(pt, phase, sep = "_"), patient = pt, phase = phase,
+        author_cell_type = ci[[col_type]], author_subtype = if (!is.na(col_sub)) ci[[col_sub]] else NA,
+        dataset = "GSE165897"))
+rm(M); gc()
+so$site <- gt$site[match(paste(so$patient, so$phase), paste(gt$patient, gt$phase))]
+so$same_site_pair <- gt$same_site_pair[match(so$patient, gt$patient)]
+so$condition <- "HGSOC"; so$treatment <- so$phase
+so[["percent.mt"]] <- PercentageFeatureSet(so, pattern = "^MT-")
+qc <- as.data.table(so@meta.data)[, .(cells = .N, median_genes = median(nFeature_RNA), median_umi = median(nCount_RNA),
+                                      median_mt = median(percent.mt)), by = .(sample, patient, phase, site)]
+print(qc); fwrite(qc, file.path(od, "qc_per_sample_author_filtered.csv"))
+check(uniqueN(so$patient) == 11, sprintf("expected 11 patients, found %d", uniqueN(so$patient)))
+
+so <- NormalizeData(so, verbose = FALSE) |> FindVariableFeatures(nfeatures = 2000, verbose = FALSE) |>
+  ScaleData(verbose = FALSE) |> RunPCA(npcs = SC_NPCS, verbose = FALSE)
+so <- RunHarmony(so, "sample", verbose = FALSE) |> FindNeighbors(reduction = "harmony", dims = 1:SC_NPCS, verbose = FALSE) |>
+  FindClusters(resolution = SC_RES, verbose = FALSE) |> RunUMAP(reduction = "harmony", dims = 1:SC_NPCS, verbose = FALSE)
+so[["RNA"]]$scale.data <- NULL; gc()
+
+# our marker annotation, cross-tabulated against the authors' labels
+ann <- annotate_clusters(so); fwrite(ann, file.path(od, "cluster_annotation_confidence.csv"))
+so$cell_type <- ann$label[match(as.character(so$seurat_clusters), ann$cluster)]
+xt <- as.data.table(table(ours = so$cell_type, authors = so$author_cell_type)); fwrite(xt[N > 0], file.path(od, "annotation_vs_authors.csv"))
+
+# malignant cells: authors' epithelial-cancer label AND our epithelial marker call (both required)
+auth_mal <- so$author_cell_type %in% SC165_MALIGNANT_LABELS
+check(any(auth_mal), "SC165_MALIGNANT_LABELS matched no cells")
+log_decision("13", "GSE165897 malignant labels", paste(SC165_MALIGNANT_LABELS, collapse = ";"))
+mal <- auth_mal & so$cell_type == "Epithelial"
+tnk <- subset(so, cell_type %in% c("T_cell", "NK"))
+tnk <- FindVariableFeatures(tnk, nfeatures = 1500, verbose = FALSE) |> ScaleData(verbose = FALSE) |> RunPCA(npcs = 20, verbose = FALSE)
+tnk <- RunHarmony(tnk, "sample", verbose = FALSE) |> FindNeighbors(reduction = "harmony", dims = 1:20, verbose = FALSE) |>
+  FindClusters(resolution = 0.8, verbose = FALSE)
+sub_ann <- subtype_tnk(tnk); fwrite(sub_ann, file.path(od, "tnk_subcluster_annotation.csv"))
+st <- setNames(as.character(so$cell_type), colnames(so))
+st[colnames(tnk)] <- sub_ann$label[match(as.character(tnk$seurat_clusters), sub_ann$cluster)]
+st[mal] <- "Epithelial_malignant"
+st[so$cell_type == "Epithelial" & !mal] <- "Epithelial_unresolved"
+so <- AddMetaData(so, st, col.name = "cell_state"); rm(tnk); gc()
+so$cell_subtype <- so$cell_state
+
+save_plot(patchwork::wrap_plots(DimPlot(so, group.by = "cell_state", label = TRUE, repel = TRUE, raster = TRUE) + NoLegend(),
+                                DimPlot(so, group.by = "author_cell_type", raster = TRUE), DimPlot(so, group.by = "phase", raster = TRUE), ncol = 3),
+          file.path(od, "umap_overview.png"), 18, 5.5)
+comp <- as.data.table(so@meta.data)[, .N, by = .(patient, phase, site, cell_state)][, frac := N / sum(N), by = .(patient, phase)]
+fwrite(comp, file.path(od, "composition_per_sample.csv"))
+
+sigs <- build_signatures(); so <- score_programmes(so, sigs)
+long <- localise(so, od, "GSE165897")
+pn <- readRDS("data/processed/panels.rds")
+o <- gene_origin(subset(so, phase == "pre_NACT"), pn$panels$core_all, od, "core_panel_preNACT")
+print(o$dominant[, .N, by = dominant][order(-N)])
+saveRDS(so, "data/processed/sc_GSE165897.rds")
+end_step()
+```
+
+
+## Patient-level immune associations and chemotherapy changes
+
+```{r}
+set.seed(SEED)
+
+suppressPackageStartupMessages({ library(edgeR); library(limma) })
+od <- out_dir("14_patient_level"); MINC <- 20
+
+summarise_sample <- function(so) {
+  md <- as.data.table(so@meta.data); md[, compartment := COMPARTMENT(cell_state)]
+  smean <- function(d, col) if (nrow(d) >= MINC) mean(d[[col]]) else NA_real_
+  md[, {
+    imm <- .SD[compartment %in% c("T_NK", "B_Plasma", "Myeloid")]; mal <- .SD[cell_state == "Epithelial_malignant"]
+    cd8 <- .SD[cell_state == "CD8_T"]; nk <- .SD[cell_state == "NK"]
+    .(n_cells = .N, n_malignant = nrow(mal), n_immune = nrow(imm),
+      mal_ECDNA_CORE = smean(mal, "ECDNA_CORE_UCell"), mal_ECDNA_NONIMMUNO = smean(mal, "ECDNA_NONIMMUNO_UCell"),
+      mal_ECDNA_IMMUNO = smean(mal, "ECDNA_IMMUNO_UCell"),
+      mal_MODEL = if ("MODEL_SIGNED_UCell" %in% names(mal)) smean(mal, "MODEL_SIGNED_UCell") else NA_real_,
+      mal_MHCI = smean(mal, "MHCI_ANTIGEN_PRESENTATION_UCell"), mal_CYCLING = smean(mal, "CELL_CYCLE_UCell"),
+      CD8_frac_immune = if (nrow(imm) >= 50) nrow(cd8) / nrow(imm) else NA_real_,
+      NK_frac_immune = if (nrow(imm) >= 50) nrow(nk) / nrow(imm) else NA_real_,
+      CD8_frac_all = nrow(cd8) / .N,
+      CD8_cytotox = smean(cd8, "CYTOTOXICITY_UCell"), NK_cytotox = smean(nk, "CYTOTOXICITY_UCell"),
+      CD8_exhaustion = smean(cd8, "EXHAUSTION_UCell")) }, by = .(sample, patient, condition, treatment)]
+}
+
+a <- readRDS("data/processed/sc_GSE184880.rds"); A <- summarise_sample(a); A[, dataset := "GSE184880"]
+pb_a <- NULL; rm(a); gc()
+b <- readRDS("data/processed/sc_GSE165897.rds"); B <- summarise_sample(b); B[, dataset := "GSE165897"]
+B <- merge(B, unique(as.data.table(b@meta.data)[, .(sample, site, phase, same_site_pair)]), by = "sample")
+S <- rbind(A[condition == "HGSOC"], B, fill = TRUE)
+fwrite(S, file.path(od, "patient_level_summary.csv"))
+
+# ---------------- A. untreated association ----------------
+U <- S[(dataset == "GSE184880") | (dataset == "GSE165897" & phase == "pre_NACT")]
+preds <- c("mal_ECDNA_CORE", "mal_ECDNA_NONIMMUNO", "mal_ECDNA_IMMUNO", "mal_MODEL")
+outs  <- c("CD8_frac_immune", "NK_frac_immune", "CD8_cytotox", "NK_cytotox", "CD8_exhaustion", "mal_MHCI")
+boot_rho <- function(d, x, y, B = 2000) { set.seed(SEED)
+  r <- replicate(B, { i <- unlist(lapply(split(seq_len(nrow(d)), d$dataset), function(ix) sample(ix, replace = TRUE)))
+    dd <- d[i]; dd[, `:=`(rx = rank(get(x)) / .N, ry = rank(get(y)) / .N), by = dataset]
+    suppressWarnings(cor(dd$rx, dd$ry)) }); quantile(r, c(.025, .975), na.rm = TRUE) }
+res <- list()
+for (x in preds) for (y in outs) {
+  d <- U[is.finite(get(x)) & is.finite(get(y))]
+  if (nrow(d) < 5) next
+  per <- d[, if (.N >= 4) .(rho = cor(get(x), get(y), method = "spearman"), n = .N,
+                            p = suppressWarnings(cor.test(get(x), get(y), method = "spearman")$p.value)), by = dataset]
+  d[, `:=`(rx = rank(get(x)) / .N, ry = rank(get(y)) / .N, rc = rank(mal_CYCLING) / .N), by = dataset]
+  pooled <- suppressWarnings(cor(d$rx, d$ry)); ci <- boot_rho(d, x, y)
+  adj <- if (all(is.finite(d$rc))) summary(lm(ry ~ rx + rc, d))$coefficients["rx", c(1, 4)] else c(NA, NA)
+  res[[length(res) + 1]] <- data.table(predictor = x, outcome = y, n_total = nrow(d),
+    rho_GSE184880 = per[dataset == "GSE184880", rho][1], n_GSE184880 = per[dataset == "GSE184880", n][1],
+    rho_GSE165897 = per[dataset == "GSE165897", rho][1], n_GSE165897 = per[dataset == "GSE165897", n][1],
+    pooled_rank_r = pooled, boot_lo = ci[1], boot_hi = ci[2],
+    same_direction = sign(per[dataset == "GSE184880", rho][1]) == sign(per[dataset == "GSE165897", rho][1]),
+    adj_cycling_beta = adj[1], adj_cycling_p = adj[2])
+}
+R <- rbindlist(res); print(R); fwrite(R, file.path(od, "untreated_patient_associations.csv"))
+pl <- melt(U[, c("sample", "dataset", "mal_ECDNA_CORE", outs), with = FALSE], id.vars = c("sample", "dataset", "mal_ECDNA_CORE"))
+save_plot(ggplot(pl[is.finite(value) & is.finite(mal_ECDNA_CORE)], aes(mal_ECDNA_CORE, value, colour = dataset)) +
+  geom_point(size = 2) + geom_smooth(method = "lm", se = FALSE, linewidth = .5) + facet_wrap(~ variable, scales = "free_y") +
+  labs(x = "Malignant-cell core ecDNA programme (patient mean UCell)", y = NULL,
+       title = "Untreated tumours: one point per patient"), file.path(od, "untreated_patient_scatter.png"), 10, 6)
+
+# ---------------- B. paired pre vs post NACT ----------------
+P <- B[, c("patient", "phase", "site", "same_site_pair", preds, outs, "mal_CYCLING", "CD8_frac_all"), with = FALSE]
+W <- dcast(P, patient + same_site_pair ~ phase, value.var = c(preds, outs, "mal_CYCLING", "CD8_frac_all"))
+pv <- list()
+for (v in c(preds, outs, "mal_CYCLING", "CD8_frac_all")) {
+  pre <- W[[paste0(v, "_pre_NACT")]]; post <- W[[paste0(v, "_post_NACT")]]; ok <- is.finite(pre) & is.finite(post)
+  if (sum(ok) < 4) next
+  dlt <- post[ok] - pre[ok]; set.seed(SEED)
+  bm <- replicate(2000, median(sample(dlt, replace = TRUE)))
+  ss <- W$same_site_pair[ok]
+  pv[[length(pv) + 1]] <- data.table(variable = v, n_pairs = sum(ok), median_delta = median(dlt),
+    boot_lo = quantile(bm, .025), boot_hi = quantile(bm, .975), n_increase = sum(dlt > 0),
+    p_wilcoxon = wilcox.test(post[ok], pre[ok], paired = TRUE, exact = FALSE)$p.value,
+    n_same_site = sum(ss), median_delta_same_site = if (sum(ss) >= 3) median(dlt[ss]) else NA_real_)
+}
+PV <- rbindlist(pv); print(PV); fwrite(PV, file.path(od, "paired_changes.csv"))
+pp <- melt(P[, c("patient", "phase", "same_site_pair", "mal_ECDNA_CORE", "mal_ECDNA_NONIMMUNO", "CD8_frac_immune", "CD8_cytotox"), with = FALSE],
+           id.vars = c("patient", "phase", "same_site_pair"))
+pp[, phase := factor(phase, c("pre_NACT", "post_NACT"))]
+save_plot(ggplot(pp[is.finite(value)], aes(phase, value, group = patient, colour = same_site_pair)) + geom_line() + geom_point() +
+  facet_wrap(~ variable, scales = "free_y") + labs(x = NULL, y = NULL, colour = "same site\npre/post",
+  title = "GSE165897: within-patient change after neoadjuvant chemotherapy"), file.path(od, "paired_changes.png"), 9, 6)
+
+# malignant-cell pseudobulk, paired design
+mal <- subset(b, cell_state == "Epithelial_malignant")
+grp <- factor(mal$sample); cnt <- LayerData(mal, "counts")
+mm <- Matrix::sparse.model.matrix(~ 0 + grp); colnames(mm) <- levels(grp)
+pbm <- as.matrix(cnt %*% mm); ncell <- table(grp)[colnames(pbm)]
+info <- unique(as.data.table(mal@meta.data)[, .(sample, patient, phase)])[match(colnames(pbm), sample)]
+keep <- ncell >= MINC & info$patient %in% info[, .N, by = patient][N == 2, patient]
+keep <- keep & info$patient %in% info[keep, .N, by = patient][N == 2, patient]
+say("paired malignant pseudobulk: %d samples from %d patients", sum(keep), uniqueN(info$patient[keep]))
+if (sum(keep) >= 6) {
+  y <- DGEList(pbm[, keep]); inf <- info[keep]
+  design <- model.matrix(~ factor(patient) + factor(phase, c("pre_NACT", "post_NACT")), inf)
+  y <- y[filterByExpr(y, design), , keep.lib.sizes = FALSE]; y <- calcNormFactors(y)
+  y <- estimateDisp(y, design); fit <- glmQLFit(y, design)
+  qt <- glmQLFTest(fit, coef = ncol(design))
+  tt <- as.data.table(topTags(qt, n = Inf)$table, keep.rownames = "gene"); fwrite(tt, file.path(od, "paired_pseudobulk_DE_malignant.csv"))
+  say("paired malignant DE: %d genes FDR<0.05", sum(tt$FDR < .05))
+  pn <- readRDS("data/processed/panels.rds"); v <- voom(y, design)
+  cam <- camera(v, lapply(pn$panels, function(s) which(rownames(v) %in% s)), design, contrast = ncol(design))
+  cam$panel <- rownames(cam); print(cam); fwrite(cam, file.path(od, "paired_pseudobulk_camera_panels.csv"))
+}
+end_step()
+```
+
+## Positive controls and detectable effects
+
+```{r}
+set.seed(SEED)
+
+suppressPackageStartupMessages({ library(survival) })
+od <- out_dir("16_positive_controls")
+set.seed(SEED)
+
+PC <- list(TCELL_FAV  = c("CD8A", "CD3E", "GZMA", "GZMB", "PRF1", "CXCL9", "CXCL10"),
+           STROMA_UNF = c("POSTN", "COL11A1", "FAP", "VCAN", "COL5A2", "COL3A1", "FN1"))
+EXPECT <- c(TCELL_FAV = "HR<1", STROMA_UNF = "HR>1")
+pn <- readRDS("data/processed/panels.rds")
+within_z <- function(m) { z <- t(scale(t(m))); z[!is.finite(z)] <- 0; z }
+sdz <- function(x) (x - mean(x)) / sd(x)
+
+cohorts <- c("TCGA_OV", "GSE140082", "GSE26712", "GSE32062")
+res <- list(); cov <- list()
+for (co in cohorts) {
+  d  <- readRDS(file.path("data/processed", paste0(co, ".rds")))
+  cl <- as.data.table(d$clin[d$clin$survival_usable, ]); ex <- d$expr[, cl$sample]
+  sets <- c(PC, list(ECDNA_CORE = pn$panels$core_all))
+  for (s in names(sets)) {
+    g <- intersect(sets[[s]], rownames(ex)); cov[[paste(co, s)]] <- data.table(cohort = co, score = s, n_genes = length(g), n_total = length(sets[[s]]))
+    x <- sdz(colMeans(within_z(ex[g, , drop = FALSE])))
+    dd <- data.table(cl, x = x)
+    strat <- "arm" %in% names(dd) && length(unique(dd$arm)) > 1
+    m  <- if (strat) coxph(Surv(os_month, os_event) ~ x + strata(arm), dd) else coxph(Surv(os_month, os_event) ~ x, dd)
+    cc <- if (strat) concordance(Surv(os_month, os_event) ~ x + strata(arm), dd, reverse = TRUE) else
+                     concordance(Surv(os_month, os_event) ~ x, dd, reverse = TRUE)
+    ci <- summary(m)$conf.int
+    res[[paste(co, s)]] <- data.table(cohort = co, score = s, n = nrow(dd), events = sum(dd$os_event),
+      HR_perSD = ci[1, 1], HR_lo = ci[1, 3], HR_hi = ci[1, 4], p = summary(m)$coefficients[1, 5],
+      C = cc$concordance, C_se = sqrt(cc$var), role = ifelse(co == "GSE32062", "training cohort", "independent"))
+  }
+  say("%s done", co)
+}
+R <- rbindlist(res); fwrite(R, file.path(od, "positive_control_survival.csv")); print(R)
+fwrite(rbindlist(cov), file.path(od, "positive_control_gene_coverage.csv"))
+
+# random-effects pooling over ALL FOUR cohorts (positive controls have no training step)
+pool_re <- function(D) { y <- log(D$HR_perSD); v <- ((log(D$HR_hi) - log(D$HR_lo)) / 3.92)^2; w <- 1 / v
+  fe <- sum(w * y) / sum(w); Q <- sum(w * (y - fe)^2); k <- length(y)
+  t2 <- max(0, (Q - (k - 1)) / (sum(w) - sum(w^2) / sum(w))); ws <- 1 / (v + t2)
+  mu <- sum(ws * y) / sum(ws); se <- sqrt(1 / sum(ws))
+  data.table(HR = exp(mu), lo = exp(mu - 1.96 * se), hi = exp(mu + 1.96 * se), p = 2 * pnorm(-abs(mu / se)),
+             I2 = if (Q > 0) max(0, (Q - (k - 1)) / Q) else 0, k = k, se_log = se) }
+P <- rbind(R[score != "ECDNA_CORE", pool_re(.SD), by = score],
+           data.table(score = "ECDNA_CORE (independent only)", pool_re(R[score == "ECDNA_CORE" & role == "independent"])))
+P[, expected := c(EXPECT, ECDNA_CORE = NA)[sub(" .*", "", score)]]
+P[, confirmed := (expected == "HR<1" & hi < 1) | (expected == "HR>1" & lo > 1)]
+print(P); fwrite(P, file.path(od, "positive_control_pooled.csv"))
+
+fp <- rbind(R[, .(score, cohort, HR_perSD, HR_lo, HR_hi)], P[, .(score = sub(" .*", "", score), cohort = "Pooled", HR_perSD = HR, HR_lo = lo, HR_hi = hi)])
+fp[, cohort := factor(cohort, c("GSE32062", "TCGA_OV", "GSE140082", "GSE26712", "Pooled"))]
+save_plot(ggplot(fp, aes(HR_perSD, cohort, xmin = HR_lo, xmax = HR_hi, colour = cohort == "Pooled")) +
+  geom_vline(xintercept = 1, linetype = 2) + geom_pointrange() + scale_x_log10() + facet_wrap(~ score, nrow = 1) +
+  scale_colour_manual(values = c("grey30", "firebrick"), guide = "none") +
+  labs(x = "Hazard ratio per SD (log scale)", y = NULL,
+       title = "Known HGSOC prognostic signatures vs the ecDNA programme, same scoring, no fitting"),
+  file.path(od, "positive_control_forest.png"), 10, 3.6)
+
+# ---- (a) precision of the nulls ----
+ph <- fread("results/07_validation/pooled_HR.csv")
+prec <- ph[, { se <- (log(HR_hi) - log(HR_lo)) / 3.92
+  .(score, HR_perSD, HR_lo, HR_hi, se_log = se,
+    HR_detectable_80pct_power = exp(2.8 * se))}]   # true HR/SD this design detects with 80% power at alpha .05
+n_sc <- 18
+prec_sc <- data.table(test = "single-cell patient-level Spearman (n = 18 untreated tumours)",
+                      r_detectable_80pct_power = tanh((qnorm(.975) + qnorm(.80)) / sqrt(n_sc - 3)))
+print(prec); print(prec_sc)
+fwrite(prec, file.path(od, "precision_bulk_null.csv")); fwrite(prec_sc, file.path(od, "precision_singlecell_null.csv"))
+
+# ---- (b) EPIC deconvolution, TCGA-OV RNA-seq (EPIC expects TPM-like RNA-seq; arrays not used) ----
+check(requireNamespace("EPIC", quietly = TRUE), "package EPIC not installed - knit once with install_packages = TRUE")
+d <- readRDS("data/processed/TCGA_OV.rds"); tpm <- 2^d$expr - 1
+tref <- tryCatch(EPIC::TRef, error = function(e) { en <- new.env(); utils::data("TRef", package = "EPIC", envir = en); en$TRef })
+ep <- EPIC::EPIC(bulk = tpm, reference = tref)
+fr <- as.data.table(ep$cellFractions, keep.rownames = "sample")
+ep_genes <- unique(c(tref$sigGenes))
+core <- intersect(pn$panels$core_all, rownames(d$expr))
+core_noepic <- setdiff(core, ep_genes)
+say("EPIC signature genes overlapping the core panel: %d of %d", length(intersect(core, ep_genes)), length(core))
+Z <- within_z(d$expr[, fr$sample])
+sc <- fread("results/07_validation/patient_scores_all_cohorts.csv")[cohort == "TCGA_OV"]
+S <- data.table(sample = fr$sample, programme = colMeans(Z[core, ]), programme_no_EPIC_genes = colMeans(Z[core_noepic, ]))
+S <- merge(S, sc[, .(sample, locked_rsf = rsf)], by = "sample", all.x = TRUE)
+S <- merge(S, fr, by = "sample")
+cells <- setdiff(names(fr), "sample")
+E <- rbindlist(lapply(c("programme", "programme_no_EPIC_genes", "locked_rsf"), function(s) rbindlist(lapply(cells, function(cn) {
+  x <- S[[s]]; y <- S[[cn]]; k <- is.finite(x) & is.finite(y)
+  ct <- suppressWarnings(cor.test(x[k], y[k], method = "spearman"))
+  # rank partial correlation controlling tumour content (EPIC otherCells)
+  rx <- resid(lm(rank(x[k]) ~ rank(S$otherCells[k]))); ry <- resid(lm(rank(y[k]) ~ rank(S$otherCells[k])))
+  pc <- cor.test(rx, ry)
+  data.table(score = s, cell = cn, n = sum(k), rho = unname(ct$estimate), p = ct$p.value,
+             partial_rho_adj_tumour = if (cn == "otherCells") NA_real_ else unname(pc$estimate),
+             partial_p = if (cn == "otherCells") NA_real_ else pc$p.value) }))))
+E[, fdr := p.adjust(p, "BH")]
+print(E); fwrite(E, file.path(od, "EPIC_TCGA_associations.csv")); fwrite(S, file.path(od, "EPIC_TCGA_per_patient.csv"))
+save_plot(ggplot(E, aes(cell, score, fill = rho)) + geom_tile() + geom_text(aes(label = sprintf("%.2f", rho)), size = 3) +
+  scale_fill_gradient2(low = "steelblue", high = "firebrick", limits = c(-1, 1)) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  labs(x = "EPIC cell fraction", y = NULL, fill = "Spearman", title = "TCGA-OV: ecDNA scores vs EPIC deconvolution (independent of MCP-counter/ESTIMATE)"),
+  file.path(od, "EPIC_TCGA_heatmap.png"), 9, 3.5)
+say("done")
+end_step()
+```
+
+# Results
+
+```{r}
+suppressPackageStartupMessages(library(data.table))
+res <- function(...) fread(file.path("results", ...))
+f2  <- function(x) formatC(x, format = "f", digits = 2)
+f3  <- function(x) formatC(x, format = "f", digits = 3)
+ci  <- function(est, lo, hi) sprintf("%s (%s–%s)", f2(est), f2(lo), f2(hi))
+fig <- function(path) knitr::include_graphics(file.path("results", path))
+stats_table <- function(...) knitr::kable(data.table(...))
+```
+
+## Cohorts
+
+```{r cohorts}
+geo  <- res("02_cohorts", "cohort_table_geo.csv")
+tcga <- res("03_tcga", "tcga_audit.csv"); tv <- setNames(tcga$value, tcga$item)
+qc1  <- res("10_atlas", "qc_cells_retained.csv")
+qc2  <- res("13_gse165897", "qc_per_sample_author_filtered.csv")
+
+cohorts <- data.table(
+  Cohort   = c("GSE32062", "TCGA-OV", "GSE140082 (ICON7)", "GSE26712", "GSE9891", "GSE184880", "GSE165897"),
+  Role     = c("Training only", "Validation; copy number", "Validation, stratified by trial arm",
+               "Validation; tumour vs normal", "Immune profiling", "Which cells express the genes",
+               "Replication; before vs after chemotherapy"),
+  Patients = c(geo[cohort == "GSE32062", survival_usable], tv[["survival_usable"]],
+               geo[cohort == "GSE140082", survival_usable], geo[cohort == "GSE26712", survival_usable],
+               geo[cohort == "GSE9891", eligible],
+               sprintf("%d tumours + %d normal ovaries", sum(grepl("HGSOC", qc1$sample)), sum(grepl("Normal", qc1$sample))),
+               sprintf("%d patients × 2 samples", uniqueN(qc2$patient))),
+  Deaths   = c(geo[cohort == "GSE32062", events], tv[["events"]], geo[cohort == "GSE140082", events],
+               geo[cohort == "GSE26712", events], "not used", "—", "—"))
+knitr::kable(cohorts, caption = "Table 1. Cohorts and their roles.")
+stats_table(`GSE184880 cells after QC` = format(sum(qc1$retained), big.mark = ","),
+     `GSE165897 cells` = format(sum(qc2$cells), big.mark = ","))
+```
+
+## Gene panel
+
+```{r panel}
+sizes <- res("04_panel", "panel_sizes.csv")
+core  <- fread("data/reference/ecDNA_gene_core_list.csv")
+imm   <- core[immunomodulatory == TRUE]
+knitr::kable(res("04_panel", "catalogue_source_provenance.csv")[, .(source, publication, n_genes)],
+             caption = "ecDNA source lists.")
+knitr::kable(sizes, caption = "Gene panels.")
+stats_table(`Core catalogue genes` = nrow(core),
+     `Immune-related core genes` = nrow(imm),
+     `of which supported only by the Bailey immunomodulatory and Lv lists` =
+       imm[sources == "Bailey2024_immunomodulatory_on_ecDNA|Lv2025_UC_ecDNA", .N])
+```
+
+## Survival
+
+```{r survival}
+cv   <- res("06_model", "outer_cv_summary.csv")
+nul  <- res("06_model", "random_panel_null.csv")
+sens <- res("06_model", "sensitivity_panels_oofC.csv")
+obs  <- sens[panel == "core_all", cv_C]
+knitr::kable(cv[, .(Model = model, `Mean C-index` = f3(mean_C), SD = f3(sd_C))],
+             caption = "Nested cross-validation in the training cohort (10 × 5-fold).")
+stats_table(`ecDNA panel C-index` = f3(obs), `Random-panel median C-index` = f3(median(nul$null_C)),
+     `Empirical p` = f2((1 + sum(nul$null_C >= obs)) / (1 + nrow(nul))))
+```
+
+```{r}
+fig("06_model/outer_cv_cindex.png")
+```
+
+```{r}
+fig("06_model/random_panel_null.png")
+```
+
+```{r panels}
+lab <- c(core_all = "Core panel (primary)", core_immuno = "Immune-related subset", core_nonimmuno = "Non-immune subset",
+         core_strict = "Strict core (two sources besides the urothelial list)", master_all = "Broad catalogue (any one source)",
+         core_DEfiltered = "Core genes changed in tumour vs normal")
+knitr::kable(sens[match(names(lab), panel), .(Panel = lab[panel], Genes = n_genes, `C-index` = f3(cv_C))],
+             caption = sprintf("Table 2. Gene panels and their five-fold cross-validated C-index (random-panel median %s).",
+                               f3(median(nul$null_C))))
+```
+
+```{r validation}
+ep  <- res("07_validation", "external_performance.csv")
+ph  <- res("07_validation", "pooled_HR.csv")
+coh <- c("TCGA_OV", "GSE140082", "GSE26712")
+rsf <- ep[score == "rsf" & cohort %in% coh]; add <- ep[score == "clinical_vs_clinical+score" & cohort %in% coh]
+knitr::kable(data.table(
+  Cohort = c("TCGA-OV", "GSE140082", "GSE26712", "Pooled"),
+  `Patients / deaths` = c(sprintf("%d / %d", rsf$n, rsf$events), sprintf("%d / %d", sum(rsf$n), sum(rsf$events))),
+  `HR per SD (95% CI)` = c(ci(rsf$HR_perSD, rsf$HR_lo, rsf$HR_hi), ph[score == "rsf", ci(HR_perSD, HR_lo, HR_hi)]),
+  `C-index` = c(f3(rsf$C), "—"),
+  `Clinical C-index → with score` = c(sprintf("%s → %s", f3(add$C_clinical), f3(add$C_clinical_plus_score)), "—"),
+  `Added value, p` = c(f2(add$p_cox), "—")),
+  caption = "Table 3. The locked model in the three validation cohorts.")
+stats_table(`Training (apparent) C-index` = f2(ep[cohort == "GSE32062" & score == "rsf", C]),
+     `TCGA-OV log-rank p` = f2(ep[cohort == "TCGA_OV" & score == "rsf", p_logrank_median]),
+     `Programme score, pooled HR` = ph[score == "programme", ci(HR_perSD, HR_lo, HR_hi)],
+     `TCGA-OV HR adjusted for proliferation` = f2(ep[cohort == "TCGA_OV" & score == "score_adj_proliferation", HR_perSD]),
+     `TCGA-OV HR adjusted for copy-number burden` = f2(res("09_cnv", "cox_score_plus_burden.csv")[term == "score", `exp(coef)`]))
+knitr::kable(res("16_positive_controls", "precision_bulk_null.csv"), caption = "Smallest detectable hazard ratio (80% power).")
+```
+
+```{r}
+fig("07_validation/KM_TCGA_OV_rsf.png")
+```
+
+## Tumour versus normal tissue
+
+```{r de}
+ov  <- res("05_de", "panel_overlap.csv")[threshold == "fdr_fc1"]
+cam <- res("05_de", "camera_panels.csv")[panel == "core_all"]
+stats_table(`Genes changed (FDR < 0.05, ≥ 2-fold)` = format(ov$n_DE, big.mark = ","), `Panel genes among them` = ov$overlap,
+     `Expected by chance` = round(ov$expected), `Enrichment p` = f2(ov$p_enrich),
+     `Lower in tumours` = ov$overlap - ov$up, `camera p (core panel)` = f2(cam$PValue))
+```
+
+```{r volcano}
+fig("05_de/volcano.png")
+```
+
+## Copy number
+
+```{r cnv}
+dc  <- res("09_cnv", "dosage_coupling_test.csv")
+amp <- res("09_cnv", "panel_amplification_top.csv")
+stats_table(`Median expression–copy-number ρ, panel genes` = f2(dc$core_median_rho),
+     `Median ρ, expression-matched background` = f2(dc$null_median))
+loci <- c(MYC = "8q24", NDRG1 = "8q24", PRKCI = "3q26", PIK3CA = "3q26", CCNE1 = "19q12", MTDH = "8q22")
+knitr::kable(amp[gene %in% names(loci)][order(-amp_freq)][, .(Gene = gene, Locus = loci[gene],
+               `Tumours with gain` = sprintf("%.0f%%", 100 * amp_freq), `Expression–copy-number ρ` = f2(rho))],
+             caption = sprintf("Table 4. Selected panel genes with high-level gain in TCGA-OV (n = %s).", tv[["rna_and_cn"]]))
+```
+
+```{r}
+fig("09_cnv/dosage_coupling_density.png")
+```
+
+## Which cells express the panel
+
+```{r}
+fig("12_programmes/umap_cell_state.png")
+```
+
+```{r}
+fig("11_infercnv/cnv_heatmap.png")
+```
+
+```{r localisation}
+top1 <- res("12_programmes", "GSE184880_top_compartment_per_patient.csv")
+top1[, group := ifelse(grepl("HGSOC", sample), "tumour", "normal ovary")]
+knitr::kable(dcast(top1[signature %in% c("ECDNA_CORE", "ECDNA_IMMUNO", "ECDNA_NONIMMUNO")],
+                   signature + group ~ top, fun.aggregate = length),
+             caption = "GSE184880: number of donors in which each cell type has the highest score.")
+share <- res("12_programmes", "core_panel_gene_dominant_compartment.csv")
+mg    <- res("12_programmes", "model_genes_origin.csv")
+top2  <- res("13_gse165897", "GSE165897_top_compartment_per_patient.csv")
+core2 <- top2[signature == "ECDNA_CORE" & !is.na(malignant_minus_next)]
+stats_table(`Median share of tumour expression from cancer cells` = sprintf("%.0f%%", 100 * median(share$malignant_share)),
+     `IKZF1 / SLAMF1 / HLA-A mainly expressed by` = paste(mg[match(c("IKZF1", "SLAMF1", "HLA-A"), gene), dominant], collapse = " / "),
+     `GSE165897: immune subset highest in myeloid` = sprintf("%d of %d", top2[signature == "ECDNA_IMMUNO" & top == "Myeloid", .N], top2[signature == "ECDNA_IMMUNO", .N]),
+     `GSE165897: full panel highest in cancer cells` = sprintf("%d of %d", core2[top == "Malignant", .N], nrow(core2)))
+```
+
+```{r}
+fig("12_programmes/GSE184880_programme_by_compartment.png")
+```
+
+## Immune context in bulk tumours
+
+```{r immune}
+pa <- res("08_immune", "pooled_associations.csv")
+g  <- function(pred, out, col = "pooled_rho") pa[predictor == pred & outcome == out][[col]]
+epic <- res("16_positive_controls", "EPIC_TCGA_associations.csv")[score == "programme"]
+e  <- function(x) epic$rho[epic$cell == x]
+stats_table(`ρ with ESTIMATE immune score` = f2(g("ECDNA_CORE", "ImmuneScore")),
+     `ρ with ESTIMATE stromal score` = f2(g("ECDNA_CORE", "StromalScore")),
+     `Panel genes shared with immune signatures` = nrow(res("08_immune", "core_genes_shared_with_immune_signatures.csv")),
+     `ρ with cytolytic activity: full panel → without shared genes` =
+       paste(f2(g("ECDNA_CORE", "CYT")), "→", f2(g("ECDNA_CORE_NO_IMMUNE_SIG", "CYT"))))
+stats_table(`Cohorts significant after purity/proliferation adjustment: cytotoxicity` = g("ECDNA_CORE", "CYTOTOXICITY", "adj_same_sign_p05"),
+     `CD8 T cells` = g("ECDNA_CORE", "CD8_T", "adj_same_sign_p05"),
+     `MHC-I antigen presentation` = g("ECDNA_CORE", "ANTIGEN_PRESENTATION_MHCI", "adj_same_sign_p05"))
+stats_table(`EPIC ρ endothelial` = f2(e("Endothelial")), `fibroblasts` = f2(e("CAFs")), `cancer (other) cells` = f2(e("otherCells")),
+     `Locked forest risk vs immune score ρ` = f2(g("risk", "ImmuneScore")))
+```
+
+```{r}
+fig("08_immune/association_heatmap.png")
+```
+
+## Cancer-cell scores, CD8 T cells and chemotherapy
+
+```{r patient-level}
+ua  <- res("14_patient_level", "untreated_patient_associations.csv")[predictor == "mal_ECDNA_CORE"]
+pc  <- res("14_patient_level", "paired_changes.csv")
+cam2 <- res("14_patient_level", "paired_pseudobulk_camera_panels.csv")
+knitr::kable(ua[outcome %in% c("CD8_frac_immune", "CD8_cytotox"),
+                .(Outcome = outcome, Patients = n_total, `Pooled r` = f2(pooled_rank_r), `95% CI` = sprintf("%s to %s", f2(boot_lo), f2(boot_hi)))],
+             caption = "Untreated tumours: cancer-cell score against CD8 measures.")
+stats_table(`Detectable r with 18 patients (80% power)` = f2(res("16_positive_controls", "precision_singlecell_null.csv")$r_detectable_80pct_power))
+knitr::kable(pc[variable %in% c("mal_ECDNA_CORE", "CD8_cytotox", "NK_cytotox"),
+                .(Measure = variable, `Paired patients` = n_pairs, Increased = n_increase, `Wilcoxon p` = f3(p_wilcoxon))],
+             caption = "Before versus after neoadjuvant chemotherapy (GSE165897).")
+stats_table(`Paired pseudobulk camera FDR (all panels)` = f2(min(cam2$FDR)))
+```
+
+```{r}
+fig("14_patient_level/untreated_patient_scatter.png")
+```
+
+```{r}
+fig("14_patient_level/paired_changes.png")
+```
+
+## Positive controls
+
+```{r controls}
+pcp <- res("16_positive_controls", "positive_control_pooled.csv")
+knitr::kable(pcp[, .(Signature = score, Cohorts = k, `Pooled HR (95% CI)` = ci(HR, lo, hi), p = signif(p, 2))],
+             caption = "Positive controls, pooled over the four survival cohorts.")
+```
+
+```{r}
+fig("16_positive_controls/positive_control_forest.png")
+```

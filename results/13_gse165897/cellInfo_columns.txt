@@ -1,0 +1,32 @@
+cell
+sample
+patient_id
+treatment_phase
+anatomical_location
+cell_type
+cell_subtype
+nCount_RNA
+nFeature_RNA
+percent.mt
+
+                           cell                    sample patient_id
+                         <char>                    <char>     <char>
+1: AAACCTGCAGGTTTCA-EOC372_pPer EOC372_primary_Peritoneum     EOC372
+2: AAACCTGGTCCGAATT-EOC372_pPer EOC372_primary_Peritoneum     EOC372
+3: AAAGATGCATCTGGTA-EOC372_pPer EOC372_primary_Peritoneum     EOC372
+4: AAAGTAGTCGCTTAGA-EOC372_pPer EOC372_primary_Peritoneum     EOC372
+5: AAATGCCAGGTGCACA-EOC372_pPer EOC372_primary_Peritoneum     EOC372
+   treatment_phase anatomical_location cell_type cell_subtype nCount_RNA
+            <char>              <char>    <char>       <char>      <int>
+1: treatment-naive          Peritoneum       EOC      EOC_C11      33538
+2: treatment-naive          Peritoneum       EOC      EOC_C12      17830
+3: treatment-naive          Peritoneum       EOC       EOC_C5      10002
+4: treatment-naive          Peritoneum       EOC       EOC_C4      17820
+5: treatment-naive          Peritoneum       EOC       EOC_C5      11509
+   nFeature_RNA percent.mt
+          <int>      <num>
+1:         5704   4.561989
+2:         3198  11.648906
+3:         2151  10.327934
+4:         3439   9.461279
+5:         2842  10.079069

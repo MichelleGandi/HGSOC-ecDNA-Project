@@ -1,0 +1,16 @@
+ours,authors,N
+Epithelial,EOC,8800
+Plasma,EOC,1
+T_cell,EOC,5
+B_cell,Immune,2691
+Epithelial,Immune,11
+Fibroblast,Immune,3
+Mast,Immune,808
+Myeloid,Immune,8306
+NK,Immune,4961
+Plasma,Immune,950
+T_cell,Immune,17205
+Epithelial,Stromal,5
+Fibroblast,Stromal,8035
+Plasma,Stromal,4
+T_cell,Stromal,1

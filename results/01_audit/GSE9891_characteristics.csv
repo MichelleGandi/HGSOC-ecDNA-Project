@@ -1,0 +1,26 @@
+field,value,n,n_distinct,numeric_like
+Consolidated.Grade ,1,20,4,TRUE
+Consolidated.Grade ,2,99,4,TRUE
+Consolidated.Grade ,3,161,4,TRUE
+Consolidated.Grade ,NA,5,4,FALSE
+Primary.Site ,Fallopian,8,3,FALSE
+Primary.Site ,Ovary,243,3,FALSE
+Primary.Site ,Peritoneum,34,3,FALSE
+StageCode ,IA,11,13,FALSE
+StageCode ,IB,2,13,FALSE
+StageCode ,IC,11,13,FALSE
+StageCode ,IIA,2,13,FALSE
+StageCode ,IIB,2,13,FALSE
+StageCode ,IIC,14,13,FALSE
+StageCode ,III,5,13,FALSE
+StageCode ,IIIA,10,13,FALSE
+StageCode ,IIIB,15,13,FALSE
+StageCode ,IIIC,187,13,FALSE
+StageCode ,IV,22,13,FALSE
+StageCode ,NA,3,13,FALSE
+StageCode ,NK,1,13,FALSE
+Subtype ,Adeno,1,3,FALSE
+Subtype ,Endo,20,3,FALSE
+Subtype ,Ser/PapSer,264,3,FALSE
+Type ,LMP,18,2,FALSE
+Type ,Malignant,267,2,FALSE

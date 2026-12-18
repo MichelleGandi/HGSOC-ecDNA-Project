@@ -1,0 +1,5 @@
+cohort,role,platform,downloaded,eligible,genes,survival_usable,events,median_fu_months,covariates
+GSE32062,train,GPL6480,260,260,19529,260,121,57,"stage,grade,debulk"
+GSE140082,external_validation,GPL14951,380,211,20819,211,55,27.1,"histology,grade,stage,debulk,age,arm"
+GSE26712,external_validation;DE_tumour_vs_normal,GPL96,195,185,12502,185,129,89.8,debulk
+GSE9891,immune_characterisation,GPL570,285,237,20838,,,,"type,subtype,stage,grade,site"

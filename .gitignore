@@ -1,0 +1,24 @@
+# large data, recreated by download_data.R and the notebook
+data/raw/
+data/processed/
+
+# R and RStudio files
+.Rhistory
+.RData
+.RDataTmp
+.Rproj.user/
+*_cache/
+*_files/
+
+# system files
+.DS_Store
+
+# pixi, Snakemake and renv working folders
+.pixi/
+.snakemake/
+renv/library/
+renv/staging/
+logs/*.log
+logs/.r_packages_restored
+logs/.analysis_complete
+data/raw/.download_complete

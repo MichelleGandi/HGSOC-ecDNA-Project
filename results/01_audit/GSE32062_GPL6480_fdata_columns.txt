@@ -1,0 +1,31 @@
+ID
+Gene title
+Gene symbol
+Gene ID
+UniGene title
+UniGene symbol
+UniGene ID
+Nucleotide Title
+GI
+GenBank Accession
+Platform_CLONEID
+Platform_ORF
+Platform_SPOTID
+Chromosome location
+Chromosome annotation
+GO:Function
+GO:Process
+GO:Component
+GO:Function ID
+GO:Process ID
+GO:Component ID
+Platform_SEQUENCE
+
+                             ID Gene title Gene symbol Gene ID UniGene title
+(+)E1A_r60_1       (+)E1A_r60_1                                             
+(+)E1A_r60_3       (+)E1A_r60_3                                             
+(+)E1A_r60_a104 (+)E1A_r60_a104                                             
+                UniGene symbol
+(+)E1A_r60_1                  
+(+)E1A_r60_3                  
+(+)E1A_r60_a104               

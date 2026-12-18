@@ -1,0 +1,5 @@
+source,n,also_in_Lv,frac,expected_frac,enrichment_p
+Bailey2024_ecDNA_oncogenes,81,45,0.556,0.229,1.96036627643442e-10
+Bailey2024_immunomodulatory_on_ecDNA,377,125,0.332,0.229,2.66365260531475e-06
+Kim2024_ecDNA_oncogenes,643,173,0.269,0.229,0.00837128233030216
+Wang2024_circular_enriched,236,112,0.475,0.229,6.82185279175053e-17

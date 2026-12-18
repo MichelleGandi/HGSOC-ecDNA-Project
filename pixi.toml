@@ -1,0 +1,27 @@
+# Workflow environment of this project. Pixi records the exact versions it installed
+# in pixi.lock (commit both).
+#
+# R 4.6.1 and the R packages are not installed by pixi: several packages used here
+# (randomForestSRC, tidyestimate, Seurat 6) are not on conda at the versions used.
+# R comes from CRAN, and renv.lock records the exact version of every R package;
+# `pixi run reproduce` installs those versions before running the analysis.
+[workspace]
+name = "HGSOC-ecDNA-Project"
+description = "ecDNA-associated gene expression in high-grade serous ovarian carcinoma: a locked, patient-level re-evaluation"
+authors = ["Michelle Gandidzanwa", "Isshaan Singh"]
+channels = ["conda-forge", "bioconda"]
+platforms = ["osx-arm64", "osx-64", "linux-64"]
+version = "1.0.0"
+
+[dependencies]
+snakemake = ">=9.27.2,<10"
+pandoc = ">=3.15,<4"
+
+[tasks]
+check = { cmd = "snakemake --version && Rscript -e 'cat(R.version.string, \"\\n\"); cat(\"pandoc\", as.character(rmarkdown::pandoc_version()), \"\\n\")'", description = "Check that Snakemake, R and pandoc are found" }
+dry-run = { cmd = "snakemake --cores 1 -n", description = "Show which steps would run, without running them" }
+r-packages = { cmd = "snakemake --cores 1 r_packages", description = "Install the exact R package versions recorded in renv.lock" }
+download = { cmd = "snakemake --cores 1 download_data", description = "Download all public input data into data/raw (about 5 GB)" }
+
+# `reproduce` rebuilds every result from the raw data with one command.
+reproduce = { cmd = "snakemake --cores all", description = "Run the whole workflow: R packages, data download and the analysis notebook" }

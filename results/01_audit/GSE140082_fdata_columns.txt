@@ -1,0 +1,33 @@
+ID
+Transcript
+Species
+Source
+Search_Key
+ILMN_Gene
+Source_Reference_ID
+RefSeq_ID
+Entrez_Gene_ID
+GI
+Accession
+Symbol
+Protein_Product
+Array_Address_Id
+Probe_Type
+Probe_Start
+SEQUENCE
+Chromosome
+Probe_Chr_Orientation
+Probe_Coordinates
+Cytoband
+Definition
+Ontology_Component
+Ontology_Process
+Ontology_Function
+Synonyms
+Obsolete_Probe_Id
+GB_ACC
+
+                       ID Transcript      Species Source  Search_Key ILMN_Gene
+ILMN_1343291 ILMN_1343291  ILMN_5311 Homo sapiens RefSeq NM_001402.4    EEF1A1
+ILMN_1651209 ILMN_1651209  ILMN_8692 Homo sapiens RefSeq NM_182838.1   SLC35E2
+ILMN_1651228 ILMN_1651228   ILMN_992 Homo sapiens RefSeq NM_001031.4     RPS28

@@ -1,0 +1,6 @@
+source,publication,evidence_type,cancer_context,to_verify,n_genes
+Bailey2024_ecDNA_oncogenes,Bailey et al. 2024 Nature 635:193,WGS amplicon reconstruction (structural),"pan-cancer (100,000 Genomes)","supplementary table ID, inclusion threshold, whether passenger genes on amplicons are included",81
+Bailey2024_immunomodulatory_on_ecDNA,Bailey et al. 2024 Nature 635:193,WGS amplicon reconstruction (structural); immune annotation by authors,"pan-cancer (100,000 Genomes)","supplementary table ID, inclusion threshold, whether passenger genes on amplicons are included",377
+Kim2024_ecDNA_oncogenes,Kim et al. 2024 Nat Genet 56:2447,WGS amplicon reconstruction (structural),multi-cancer,"supplementary table ID, inclusion threshold, whether passenger genes on amplicons are included",643
+Lv2025_UC_ecDNA,Lv et al. 2025 Cancer Discov 15:1225,"ecDNA-resident genes in urothelial carcinoma (structural, single cancer type)",urothelial carcinoma only,"supplementary table ID, inclusion threshold, whether passenger genes on amplicons are included",4346
+Wang2024_circular_enriched,Wang et al. 2024 Nat Commun 15:1515,computational ecDNA prediction; genes enriched on circular amplicons,pan-cancer (TCGA etc.),"supplementary table ID, inclusion threshold, whether passenger genes on amplicons are included",236

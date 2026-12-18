@@ -1,0 +1,29 @@
+field,value,n,n_distinct,numeric_like
+debulking_status,Inoperable,2,3,FALSE
+debulking_status,OPTIMAL,290,3,FALSE
+debulking_status,SUB-OPTIMAL,88,3,FALSE
+figo_stage,I,20,4,FALSE
+figo_stage,II,31,4,FALSE
+figo_stage,III,266,4,FALSE
+figo_stage,IV,63,4,FALSE
+histology.serous,other,103,2,FALSE
+histology.serous,serous,277,2,FALSE
+newgrade,high.grade,281,3,FALSE
+newgrade,low.grade,74,3,FALSE
+newgrade,NA,25,3,FALSE
+t1_cluster_name,differentiated,86,4,FALSE
+t1_cluster_name,immunoreactive,124,4,FALSE
+t1_cluster_name,mesenchymal,73,4,FALSE
+t1_cluster_name,proliferative,97,4,FALSE
+tissue preparation,FFPE,380,1,FALSE
+tissue,ovarian cancer,380,1,FALSE
+treatment,bevacizumab,199,2,FALSE
+treatment,standard,181,2,FALSE
+age,NUMERIC min=21 median=59 max=80 n_na=0,380,51,TRUE
+final_osid,NUMERIC min=0 median=0 max=1 n_na=0,380,2,TRUE
+final_ostm,NUMERIC min=1 median=770 max=1.33e+03 n_na=0,380,306,TRUE
+final_pfsid,NUMERIC min=0 median=1 max=1 n_na=0,380,2,TRUE
+final_pfstm,NUMERIC min=1 median=550 max=1.33e+03 n_na=0,380,325,TRUE
+manuscript_analysis359,NUMERIC min=0 median=1 max=1 n_na=0,380,2,TRUE
+plate,NUMERIC min=1 median=3 max=6 n_na=0,380,6,TRUE
+sentrix_id,NUMERIC min=5.8e+09 median=5.8e+09 max=6.83e+09 n_na=0,380,40,TRUE

@@ -1,0 +1,16 @@
+cluster,label,second,rel_best,gap,abs_best,confidence,cd3_mean,reassigned_from_NK
+0,CD8_T,NK,1,0.82,4.91,high,8.93,FALSE
+1,CD8_T,CD4_T,0.32,0.13,1.59,low,2.66,FALSE
+2,CD8_T,CD4_T,0.38,0.17,2.78,low,2.12,TRUE
+3,CD8_T,CD4_T,0.55,0.15,2.72,low,5.92,FALSE
+4,CD4_T,CD8_T,1,0.85,10.23,high,6.89,FALSE
+5,Treg,CD4_T,1,0.02,6.33,low,9.08,FALSE
+6,CD8_T,CD8_T,1,0.74,7.41,high,3.83,TRUE
+7,CD8_T,Treg,0.42,0.26,2.07,medium,5.47,FALSE
+8,CD8_T,CD4_T,0.5,0.32,2.47,medium,5.12,FALSE
+9,CD4_T,Treg,0.49,0.15,5,low,9.24,FALSE
+10,CD8_T,CD8_T,0.84,0.55,6.24,high,3.57,TRUE
+11,CD8_T,CD4_T,0.1,0.03,0.5,low,1.69,FALSE
+12,CD8_T,Treg,0.29,0.2,1.44,low,2.63,FALSE
+13,CD8_T,CD4_T,0.4,0.32,1.95,medium,3.11,FALSE
+14,CD8_T,NK,0.51,0.32,2.52,medium,6.31,FALSE

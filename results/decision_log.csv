@@ -1,0 +1,35 @@
+step,item,decision,evidence
+2,GSE32062 scale,log2,see results/01_audit/scale_audit.csv
+2,GSE140082 scale,log2,see results/01_audit/scale_audit.csv
+2,GSE26712 scale,log2,see results/01_audit/scale_audit.csv
+2,GSE9891 scale,log2,see results/01_audit/scale_audit.csv
+2,GSE32062 scale,log2,see results/01_audit/scale_audit.csv
+2,GSE140082 scale,log2,see results/01_audit/scale_audit.csv
+2,GSE26712 scale,log2,see results/01_audit/scale_audit.csv
+2,GSE9891 scale,log2,see results/01_audit/scale_audit.csv
+3,TCGA endpoint source,TCGA-CDR (Liu 2018) OS / PFI,data/raw/TCGA-CDR-SupplementalTableS1.xlsx
+4,primary panel,"core_all, 347 genes measurable in all bulk cohorts",""
+2,GSE32062 scale,log2,see results/01_audit/scale_audit.csv
+2,GSE140082 scale,log2,see results/01_audit/scale_audit.csv
+2,GSE26712 scale,log2,see results/01_audit/scale_audit.csv
+2,GSE9891 scale,log2,see results/01_audit/scale_audit.csv
+2,GSE32062 scale,log2,see results/01_audit/scale_audit.csv
+2,GSE140082 scale,log2,see results/01_audit/scale_audit.csv
+2,GSE26712 scale,log2,see results/01_audit/scale_audit.csv
+2,GSE9891 scale,log2,see results/01_audit/scale_audit.csv
+3,TCGA endpoint source,TCGA-CDR (Liu 2018) OS / PFI,data/raw/TCGA-CDR-SupplementalTableS1.xlsx
+4,primary panel,"core_all, 347 genes measurable in all bulk cohorts",""
+2,GSE32062 scale,log2,see results/01_audit/scale_audit.csv
+2,GSE140082 scale,log2,see results/01_audit/scale_audit.csv
+2,GSE26712 scale,log2,see results/01_audit/scale_audit.csv
+2,GSE9891 scale,log2,see results/01_audit/scale_audit.csv
+3,TCGA endpoint source,TCGA-CDR (Liu 2018) OS / PFI,data/raw/TCGA-CDR-SupplementalTableS1.xlsx
+4,primary panel,"core_all, 347 genes measurable in all bulk cohorts",""
+2,GSE32062 scale,log2,see results/01_audit/scale_audit.csv
+2,GSE140082 scale,log2,see results/01_audit/scale_audit.csv
+2,GSE26712 scale,log2,see results/01_audit/scale_audit.csv
+2,GSE9891 scale,log2,see results/01_audit/scale_audit.csv
+3,TCGA endpoint source,TCGA-CDR (Liu 2018) OS / PFI,data/raw/TCGA-CDR-SupplementalTableS1.xlsx
+4,primary panel,"core_all, 347 genes measurable in all bulk cohorts",""
+13,GSE165897 cellInfo mapping,id=cell sample=sample type=cell_type subtype=cell_subtype,""
+13,GSE165897 malignant labels,EOC,""

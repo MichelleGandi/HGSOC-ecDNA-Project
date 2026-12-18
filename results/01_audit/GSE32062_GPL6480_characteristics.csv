@@ -1,0 +1,16 @@
+field,value,n,n_distinct,numeric_like
+Stage,IIIa,4,4,FALSE
+Stage,IIIb,20,4,FALSE
+Stage,IIIc,180,4,FALSE
+Stage,IV,56,4,FALSE
+surgery status,optimal,102,3,FALSE
+surgery status,Optimal,1,3,FALSE
+surgery status,suboptimal,157,3,FALSE
+tissue,high-grade serous ovarian cancer tumor,260,1,FALSE
+death (1),NUMERIC min=0 median=0 max=1 n_na=0,260,2,TRUE
+grading,NUMERIC min=2 median=2 max=3 n_na=0,260,2,TRUE
+os (m),NUMERIC min=1 median=41.5 max=128 n_na=0,260,91,TRUE
+pfs (m),NUMERIC min=1 median=19 max=119 n_na=0,260,79,TRUE
+platinum,NUMERIC min=1 median=1 max=1 n_na=0,260,1,TRUE
+rec (1),NUMERIC min=0 median=1 max=1 n_na=0,260,2,TRUE
+taxane,NUMERIC min=1 median=1 max=1 n_na=0,260,1,TRUE
