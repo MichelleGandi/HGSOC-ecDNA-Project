@@ -1,10 +1,10 @@
 # ecDNA-associated gene expression in high-grade serous ovarian carcinoma
 
-Code and outputs for the project *ecDNA-associated gene expression in high-grade serous ovarian carcinoma: a locked, patient-level re-evaluation* (Michelle Gandidzanwa, Isshaan Singh).
+Code and outputs for the project *ecDNA-associated gene expression in high-grade serous ovarian carcinoma* (Michelle Gandidzanwa, Isshaan Singh).
 
 Run the whole analysis with one command: `pixi run reproduce` (see [Reproduce the results](#reproduce-the-results)).
 
-The project tests whether the expression of 347 genes catalogued on extrachromosomal DNA (ecDNA) predicts survival or marks immune-cold tumours in high-grade serous ovarian carcinoma (HGSOC), and which cells express these genes. A survival model is trained in one cohort, frozen and tested once in three independent cohorts. Copy number, bulk immune estimates and two single-cell atlases show where the signal comes from, and T-cell and stromal signatures serve as positive controls.
+The project tests whether the expression of 347 genes catalogued on extrachromosomal DNA (ecDNA) predicts survival or marks immune-cold tumors in high-grade serous ovarian carcinoma (HGSOC) and which cells express these genes. A survival model is trained in one cohort, frozen and tested once in three independent cohorts. Copy number, bulk immune estimates and two single-cell atlases show where the signal comes from and T-cell and stromal signatures serve as positive controls.
 
 ## Repository contents
 
@@ -13,16 +13,16 @@ The project tests whether the expression of 347 genes catalogued on extrachromos
 | `HGSOC_ecDNA_analysis.Rmd` | The complete analysis in one R Markdown notebook, from the input data to every table and figure |
 | `HGSOC_ecDNA_analysis.html` | The knitted notebook from the run behind the report |
 | `download_data.R` | Downloads all public input data into `data/` |
-| `Snakefile` | Snakemake workflow: installs the R packages, downloads the data, then runs the notebook |
+| `Snakefile` | Snakemake workflow: installs the R packages, downloads the data then runs the notebook |
 | `pixi.toml`, `pixi.lock` | pixi environment with the workflow tools (Snakemake, pandoc), with exact versions locked |
 | `renv.lock` | Exact versions of every R and Bioconductor package used in the run behind the report |
-| `LICENSE`, `CITATION.cff` | MIT licence, and how to cite this work |
+| `LICENSE`, `CITATION.cff` | MIT licence and how to cite this work |
 | `data/README.md` | Every input file, what it is and where it comes from |
 | `data/reference/` | Reference files: ecDNA gene lists, gene positions, Hallmark gene sets, MCP-counter markers |
 | `results/` | All outputs of the run behind the report (tables as CSV, figures as PNG) |
 | `logs/` | Installed package versions (`00_package_status.csv`) and `sessionInfo()` of that run |
 
-The raw and processed data (about 6.5 GB) are not stored in the repository. `download_data.R` recreates `data/raw/`, and the notebook creates `data/processed/`.
+The raw and processed data (about 6.5 GB) are not stored in the repository. `download_data.R` recreates `data/raw/` and the notebook creates `data/processed/`.
 
 ## Data sources
 
@@ -51,7 +51,7 @@ The random survival forest and the single-cell clustering depend on package vers
 
 ## Reproduce the results
 
-Requirements: [Pixi](https://pixi.sh), [R 4.6.1](https://cran.r-project.org/) and an internet connection, on macOS or Linux. A full run needs about 10 GB of free disk and at least 8 GB of RAM (16 GB recommended).
+Requirements: [Pixi](https://pixi.sh), [R 4.6.1](https://cran.r-project.org/) and an internet connection, on macOS or Linux. A full run needs about 10 GB of free disk and at least 8 GB of RAM.
 
 ```bash
 git clone https://github.com/MichelleGandi/HGSOC-ecDNA-Project.git
@@ -62,10 +62,10 @@ pixi run reproduce
 `pixi run reproduce` does four things:
 1. It installs the exact workflow tool versions in `pixi.lock` (Snakemake and pandoc).
 2. It installs the exact R and Bioconductor package versions in `renv.lock`.
-3. It downloads all public data into `data/raw/` (about 5 GB, 30–60 minutes).
+3. It downloads all public data into `data/raw/` (about 5 GB, 30-60 minutes).
 4. It runs the Snakemake workflow in `Snakefile`, which knits `HGSOC_ecDNA_analysis.Rmd`.
 
-The notebook writes every table and figure to `results/` and the report to `HGSOC_ecDNA_analysis.html`. The analysis itself downloads nothing and reads only from `data/`. A full run takes about 1.5–2 hours after the download, and each step's log is written to `logs/`.
+The notebook writes every table and figure to `results/` and the report to `HGSOC_ecDNA_analysis.html`. The analysis itself downloads nothing and reads only from `data/`. A full run takes about 1.5–2 hours after the download and each step's log is written to `logs/`.
 
 Other entry points:
 - `pixi run check` checks that Snakemake, pandoc and R are found.
